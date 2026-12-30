@@ -1,0 +1,90 @@
+---
+title: "02. Reporting Triangles, Nowcasting & Causal Auditing"
+subtitle: "Empirical-Bayes Mack Conditioning, Reporting-Outage Resilience & Bit-for-Bit Future-Data Invariance"
+author: "Simon D. W. Frost"
+format: html
+---
+
+## Overview
+
+Real-time infectious disease surveillance suffers from **right-truncation**: the most recent weeks (`h = -2, -1`) are incomplete and revise upward across subsequent data releases, often punctuated by sudden reporting outages or batch uploads.
+
+This vignette demonstrates how `EpiJEPA.jl`:
+1. Constructs realistic 4-release reporting triangles (`simulate_delayed_panel`, `make_delayed_triangle`),
+2. Applies precision-weighted Empirical-Bayes Mack shrinkage (`compute_causal_mack_and_anchor`) to shield against lag-0 ratio blowups,
+3. Jointly nowcasts (`h = -2..-1`) and forecasts (`h = 0..+3`) under a sudden lag-0 reporting outage,
+4. Certifies zero future leakage with `audit_causal_invariance(model, series, origin) == 0.0`.
+
+```{julia}
+using EpiJEPA
+using Plots
+using Random
+using Statistics
+
+gr()
+```
+
+## 1. Simulating a Delayed Surveillance Triangle & Outage
+
+```{julia}
+rng = MersenneTwister(2026)
+T_tot = 30
+true_counts = zeros(Float64, 4, T_tot)
+for t in 1:T_tot
+    base = 420.0 + 180.0 * sin(2pi * (t - 4) / 20.0)
+    true_counts[2, t] = max(10.0, round(0.50 * base + 18.0 * randn(rng)))
+    true_counts[3, t] = max(5.0,  round(0.32 * base + 14.0 * randn(rng)))
+    true_counts[4, t] = max(2.0,  round(0.18 * base + 10.0 * randn(rng)))
+    true_counts[1, t] = true_counts[2, t] + true_counts[3, t] + true_counts[4, t]
+end
+
+v_lag = simulate_delayed_panel(true_counts; seed = 42, base_q = (0.28, 0.68, 0.89, 0.96, 0.995))
+tri_del = make_delayed_triangle(
+    v_lag, 25;
+    locations = ["Country", "Prov 1", "Prov 2", "Prov 3"],
+    levels = [:country, :province, :province, :province],
+    parent_idxs = [1, 1, 1, 1],
+)
+
+mk = compute_causal_mack_and_anchor(tri_del)
+println("Truncated observed h=-5..-1 (Country): ", round.(tri_del.c_releases[1, 1, 12:16]; digits = 1))
+println("EB-Mack completed h=-5..-1 (Country) : ", round.(mk.c_mack[1, 12:16]; digits = 1))
+println("Ground truth      h=-5..-1 (Country) : ", round.(true_counts[1, 20:24]; digits = 1))
+println("Adaptive log_anchor (count)          : ", round(expm1(mk.log_anchor[1]); digits = 1))
+```
+
+## 2. Joint Nowcasting + Forecasting with `EpiJEPA` vs. Baselines
+
+```{julia}
+sim = simulate_multipathogen_dataset(64; seed = 17, exclude_childhood = true)
+cfg = TrainingConfig(
+    architecture = :universal, d_model = 48, d_latent_u = 12, hidden_readout = 64,
+    pretrain_epochs = 6, head_epochs = 8, tree_batch_size = 8, head_batch_size = 64,
+    n_train_paths = 12, verbose = false, seed = 42,
+)
+model = fit_epijepa(sim; config = cfg)
+
+fc_jepa = forecast(model, tri_del; n_samples = 100, seed = 42)
+fc_pers = persistence_baseline(tri_del; n_samples = 100, seed = 42)
+bl = causal_mack_renewal(tri_del; n_samples = 100, seed = 42)
+
+truth = true_counts[:, 20:28]'  # h = -5..+3
+ev_j = evaluate_forecasts(fc_jepa, truth; eval_horizons = -2:3, baseline = fc_pers)
+ev_r = evaluate_forecasts(bl.renewal_ar1, truth; eval_horizons = -2:3, baseline = fc_pers)
+
+println("Delayed Nowcast+Forecast (h = -2..+3):")
+println("  EpiJEPA        -> WIS=$(round(ev_j.wis; digits=1)), relWIS=$(round(ev_j.rel_wis; digits=3)), Cov95=$(round(ev_j.cov95; digits=2))")
+println("  Causal-Renewal -> WIS=$(round(ev_r.wis; digits=1)), relWIS=$(round(ev_r.rel_wis; digits=3)), Cov95=$(round(ev_r.cov95; digits=2))")
+
+plot(fc_jepa; location = 1, truth = truth[:, 1], title = "Real-Time Delayed Nowcast + Forecast (Country)", size = (720, 360))
+```
+
+## 3. Automated Future-Data Perturbation Audit
+
+Every forecasting model in `EpiJEPA.jl` can be certified bit-for-bit leak-free by scrambling all observations strictly after the forecast origin by `+9,999` and confirming `max|diff| == 0.0`:
+
+```{julia}
+max_diff = audit_causal_invariance(model, true_counts, 25; seed = 999, perturb = 9999.0)
+println("Future-Data Perturbation Audit max|diff| = ", max_diff)
+@assert max_diff == 0.0
+```

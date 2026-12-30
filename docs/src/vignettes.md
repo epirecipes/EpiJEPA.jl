@@ -1,0 +1,15 @@
+# Vignettes
+
+The vignettes are executable Quarto documents (Julia engine) in the `vignettes/` directory of the repository. They are rendered by the Documentation workflow and bundled into this site; the links below open the rendered HTML pages. To render them locally:
+
+```sh
+cd vignettes
+julia --project=. -e 'using Pkg; Pkg.develop(path=".."); Pkg.instantiate()'
+quarto render
+```
+
+| # | Vignette | Core Capabilities Covered |
+|--:|---|---|
+| 1 | [Getting Started with EpiJEPA.jl](vignettes/01_getting_started.html) | `simulate_multipathogen_dataset`, `TrainingConfig`, `fit_epijepa`, `forecast`, `evaluate_forecasts`, `RecipesBase` fan plots, JLD2 serialization |
+| 2 | [Reporting Triangles, Nowcasting & Causal Auditing](vignettes/02_reporting_triangles_nowcasting.html) | `SurveillanceTriangle`, `simulate_delayed_panel`, `make_delayed_triangle`, `compute_causal_mack_and_anchor`, reporting-outage stress test, `audit_causal_invariance` |
+| 3 | [Zero-Shot Multi-Pathogen Forecasting on Project Tycho](vignettes/03_tycho_multipathogen_zeroshot.html) | `load_wide_csv`, zero-shot multi-disease evaluation across Project Tycho US datasets, `persistence_baseline`, `causal_mack_renewal`, `pool_forecasts`, frozen-latent PCA manifold |

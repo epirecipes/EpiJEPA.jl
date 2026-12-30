@@ -1,0 +1,99 @@
+---
+title: "01. Getting Started with EpiJEPA.jl"
+subtitle: "100% Synthetic Multi-Pathogen Pretraining, Probabilistic Fan Plots & Proper Scoring in Lux.jl"
+author: "Simon D. W. Frost"
+format: html
+---
+
+## Overview
+
+`EpiJEPA.jl` implements **Joint-Embedding Predictive Architectures (JEPA)** for zero-shot multi-pathogen epidemic nowcasting and forecasting in pure Julia (`Lux.jl` + `Optimisers.jl` + `Zygote.jl`).
+
+In this vignette we:
+1. Generate a 100% synthetic hierarchical multi-pathogen dataset (`simulate_multipathogen_dataset`),
+2. Train a two-stage `MultiPathogenJEPA` + `ScaleEquivariantReadout` model (`fit_epijepa`),
+3. Produce joint probabilistic forecasts (`forecast`) and plot 50%/95% fan intervals via `RecipesBase`,
+4. Score forecasts with exact 23-quantile WIS, Energy Score, Trend RPS, and 95% coverage against causal baselines.
+
+```{julia}
+using EpiJEPA
+using Plots
+using Random
+using Statistics
+
+gr()
+```
+
+## 1. Synthetic Multi-Pathogen Outbreak Library
+
+By default `exclude_childhood = true` trains on the three smooth generic dynamical archetypes (`:filovirus`, `:respiratory_shift`, `:endemic_vector`) paired randomly with settled, fast-delay, and slow outage-prone reporting triangles across 5 orders of magnitude (`18..45,000 cases/wk`).
+
+```{julia}
+sim = simulate_multipathogen_dataset(64; seed = 2026, exclude_childhood = true)
+println("Context tensor shape : ", size(sim.x_uni), "  (features, weeks, nodes, trees)")
+println("Target counts range  : ", extrema(sim.y_true))
+```
+
+## 2. Two-Stage Pure-JEPA Training (`Lux.jl` + `Zygote.jl`)
+
+Stage 1 pretrains the autoregressive hierarchical world model via variational ELBO + free-bits KL + `ScaleBalancedSACReg`. Stage 2 freezes the backbone and optimizes `ScaleEquivariantReadout` directly on proper scoring rules (`QL_23`, Energy Score, 11-range Soft-PIT, Trend RPS, Presence BCE, and amortized weekly $R_t$).
+
+```{julia}
+cfg = TrainingConfig(
+    architecture = :universal,
+    d_model = 48,
+    d_latent_u = 12,
+    n_heads = 4,
+    hidden_readout = 64,
+    pretrain_epochs = 6,
+    head_epochs = 8,
+    tree_batch_size = 8,
+    head_batch_size = 64,
+    n_train_paths = 12,
+    verbose = false,
+    seed = 42,
+)
+model = fit_epijepa(sim; config = cfg)
+
+p_loss = plot(
+    plot(model.history["backbone_loss"]; lw = 2, label = "Stage 1: JEPA ELBO + SACReg", xlabel = "Epoch", ylabel = "Loss"),
+    plot(model.history["readout_loss"]; lw = 2, color = :darkorange, label = "Stage 2: Proper Scoring Readout", xlabel = "Epoch", ylabel = "Loss");
+    layout = (1, 2), size = (760, 280),
+)
+p_loss
+```
+
+## 3. Zero-Shot Scale-Equivariant Forecasting & Fan Plot
+
+Because `ScaleEquivariantReadout` operates in anchor-centered relative log-deltas without an absolute count ceiling, the exact same frozen model handles high-count national waves (`~40,000 cases/wk`) and sparse local counts simultaneously.
+
+```{julia}
+rng = MersenneTwister(123)
+T_tot = 26
+series = zeros(Float64, 4, T_tot)
+for t in 1:T_tot
+    wave = exp(0.65 * sin(2pi * t / 22.0))
+    series[2, t] = round(14000.0 * wave + 500.0 * randn(rng))
+    series[3, t] = round(9000.0 * wave + 400.0 * randn(rng))
+    series[4, t] = round(3500.0 * wave + 250.0 * randn(rng))
+    series[1, t] = series[2, t] + series[3, t] + series[4, t]
+end
+
+tri = SurveillanceTriangle(
+    series[:, 1:21];
+    locations = ["National", "Region A", "Region B", "Region C"],
+    levels = [:country, :province, :province, :province],
+)
+fc = forecast(model, tri; n_samples = 100, seed = 42)
+fc_pers = persistence_baseline(tri; n_samples = 100, seed = 42)
+bl = causal_mack_renewal(tri; n_samples = 100, seed = 42)
+
+truth = series[:, 17:25]'  # exact horizons h = -5..+3
+ev_jepa = evaluate_forecasts(fc, truth; eval_horizons = 0:3, baseline = fc_pers)
+ev_ren  = evaluate_forecasts(bl.renewal_ar1, truth; eval_horizons = 0:3, baseline = fc_pers)
+
+println("EpiJEPA        -> WIS=$(round(ev_jepa.wis; digits=1)), relWIS=$(round(ev_jepa.rel_wis; digits=3)), Cov95=$(round(ev_jepa.cov95; digits=2)), relES=$(round(ev_jepa.rel_es; digits=3))")
+println("Causal-Renewal -> WIS=$(round(ev_ren.wis; digits=1)), relWIS=$(round(ev_ren.rel_wis; digits=3)), Cov95=$(round(ev_ren.cov95; digits=2)), relES=$(round(ev_ren.rel_es; digits=3))")
+
+plot(fc; location = 1, truth = truth[:, 1], size = (720, 360))
+```
