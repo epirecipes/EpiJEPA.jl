@@ -25,6 +25,12 @@ const LOG_THRESH_LO = Float32(log(1.0 - TREND_THRESHOLD))
 const P_FLOOR = 0.005
 
 const REGIME_NAMES = (:filovirus, :respiratory_shift, :endemic_vector, :childhood_tsir)
+const ACT_DIM = 4
+const DYN_CH_IDXS = Int[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 21, 22]
+const STATIC_DIM = 4
+const ACTION_PLANS_TRAIN = (:none, :contact, :vax, :focal)
+const ACTION_PLANS_TEST = (:none, :contact, :vax, :focal, :combined)
+const DISRUPTION_NAMES = (:clean, :backlog, :holiday_gap, :weekly_batch, :region_dropout, :ascert_step)
 
 """
     SurveillanceTriangle
@@ -212,4 +218,128 @@ struct ProperScoreSummary
     rel_es::Float64
     trend_rps::Float64
     brier_presence::Float64
+end
+
+"""
+    ActionSyntheticDataset
+
+Batch of `N` coherent 16-node synthetic multi-pathogen hierarchical outbreak trees with coupled
+common-random-number (CRN) counterfactual intervention branches (`J = 4` training plans or `J = 5`
+test plans including held-out OOD `:combined`), plus optional unseen operational reporting
+disruptions (`:backlog`, `:holiday_gap`, `:weekly_batch`, `:region_dropout`, `:ascert_step`).
+"""
+struct ActionSyntheticDataset
+    x_uni::Array{Float32,4}         # (22, 16, K, N)
+    act_hist::Array{Float32,4}      # (4, 16, K, N)
+    act_plans::Array{Float32,5}     # (4, 4, J, K, N)
+    y_branches::Array{Float32,4}    # (9, J, K, N)
+    y_tfeats::Array{Float32,5}      # (4, 9, J, K, N)
+    c_obs_now::Array{Float32,3}     # (5, K, N)
+    c_mack_now::Array{Float32,3}    # (5, K, N)
+    lag_now_norm::Array{Float32,3}  # (5, K, N)
+    log_anchor::Matrix{Float32}     # (K, N)
+    is_delayed::Matrix{Float32}     # (K, N)
+    s_frac_ref::Matrix{Float32}     # (K, N)
+    levels::Matrix{Int}             # (K, N)
+    regimes::Vector{Int}            # (N,)
+    plan_names::Vector{Symbol}      # length J
+    disruptions::Dict{Symbol,NamedTuple}
+end
+
+"""
+    ActionConfig(; kwargs...)
+
+Hyperparameters for training action-conditioned counterfactual world models via
+[`fit_action_epijepa`](@ref).
+
+Supported `mode` values:
+- `:jepa` (default): constant-input-free `ActionEpiJEPA` + AdaLN-zero single-pass counterfactual
+  predictor + Stein LogDet `ScaleBalancedSACReg` + paired what-if contrast loss,
+- `:residual_jepa`: Residual `ActionEpiJEPA` learning log-count & counterfactual corrections over
+  a misspecified causal Renewal baseline (`compute_misspecified_renewal_base`),
+- `:jepa_static_enc`: ablation passing static `log_anchor/10` and `level_oh` into the encoder,
+- `:jepa_no_whatif`: single-arm observational ablation without paired what-if branches,
+- `:untrained_enc`: frozen randomly initialized backbone + trained Stage 2 readout control.
+"""
+Base.@kwdef struct ActionConfig
+    mode::Symbol = :jepa
+    d_model::Int = 64
+    d_latent_u::Int = 16
+    n_heads::Int = 4
+    hidden_readout::Int = 96
+    pretrain_epochs::Int = 16
+    head_epochs::Int = 18
+    tree_batch_size::Int = 16
+    head_batch_size::Int = 96
+    n_train_paths::Int = 16
+    lr_backbone::Float32 = 1.5f-3
+    lr_readout::Float32 = 2.0f-3
+    weight_decay::Float32 = 1.0f-4
+    sacreg_weight::Float32 = 0.85f0
+    kl_beta::Float32 = 0.08f0
+    free_bits::Float32 = 0.10f0
+    vis_weight::Float32 = 0.15f0
+    probe_weight::Float32 = 0.20f0
+    cf_lat_weight::Float32 = 0.50f0
+    paired_contrast_weight::Float32 = 0.65f0
+    grad_clip::Float32 = 1.0f0
+    seed::Int = 42
+    verbose::Bool = true
+end
+
+"""
+    ActionJEPAModel
+
+Trained action-conditioned counterfactual world model (`:jepa` or `:residual_jepa` / ablations)
+bundling frozen `Lux.jl` backbone, calibrated counterfactual trajectory readout, config, and loss
+history.
+"""
+struct ActionJEPAModel{B,PB,SB,R,PR,SR}
+    backbone::B
+    ps_backbone::PB
+    st_backbone::SB
+    readout::R
+    ps_readout::PR
+    st_readout::SR
+    config::ActionConfig
+    history::Dict{String,Vector{Float64}}
+end
+
+"""
+    CounterfactualForecast
+
+CRN-coupled probabilistic trajectories across `J` counterfactual intervention plans simultaneously.
+
+# Fields
+- `locations::Vector{String}`: location names (`K`).
+- `horizons::Vector{Int}`: target horizons `[-5, ..., +3]`.
+- `plan_names::Vector{Symbol}`: names of the `J` evaluated plans (e.g. `[:none, :contact, :vax, :focal, :combined]`).
+- `samples::Array{Float64,4}`: `(M, 9, J, K)` CRN-coupled weekly count trajectories across all `J` plans.
+- `embeddings::Matrix{Float32}`: `(D, K)` frozen context latent embeddings.
+- `log_anchor::Vector{Float32}`: `(K,)` adaptive log1p anchor per location.
+- `observed_now::Matrix{Float32}`: `(5, K)` raw observed counts on `h = -5..-1`.
+"""
+struct CounterfactualForecast
+    locations::Vector{String}
+    horizons::Vector{Int}
+    plan_names::Vector{Symbol}
+    samples::Array{Float64,4}
+    embeddings::Matrix{Float32}
+    log_anchor::Vector{Float32}
+    observed_now::Matrix{Float32}
+end
+
+"""
+    CounterfactualScoreSummary
+
+Proper scoring and counterfactual effect accuracy metrics returned by [`evaluate_counterfactuals`](@ref).
+"""
+struct CounterfactualScoreSummary
+    none_log_wis::Float64
+    none_cov95::Float64
+    mean_eff_r::Float64
+    mean_eff_mae::Float64
+    mean_eff_wis::Float64
+    mean_eff_cov95::Float64
+    by_plan::Dict{Symbol,NamedTuple}
 end

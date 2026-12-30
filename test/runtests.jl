@@ -198,4 +198,105 @@ using EpiJEPA
         @test all(x -> abs(x - 1.0f0) < 1e-4, sum(fc_blind.router_probs; dims = 1))
         @test size(fc_prompt.samples) == (24, N_HORIZONS, 3)
     end
+
+    @testset "6. Action-Conditioned Counterfactuals, Residual-JEPA & Operational Disruptions" begin
+        # 6a. Paired counterfactual simulator & operational disruptions
+        sim_tr = simulate_action_dataset(4; seed = 301, include_combined = false)
+        @test size(sim_tr.x_uni) == (N_UNI_FEATS, CTX_LEN, TREE_K, 4)
+        @test size(sim_tr.act_hist) == (ACT_DIM, CTX_LEN, TREE_K, 4)
+        @test size(sim_tr.act_plans) == (ACT_DIM, 4, 4, TREE_K, 4)
+        @test size(sim_tr.y_branches) == (N_HORIZONS, 4, TREE_K, 4)
+        @test sim_tr.plan_names == collect(ACTION_PLANS_TRAIN)
+        @test all(isfinite, sim_tr.x_uni) && all(y -> y >= 0.0f0, sim_tr.y_branches)
+        # All J counterfactual branches share identical nowcast truth on h = -5..-1
+        for j in 2:4
+            @test sim_tr.y_branches[1:5, j, :, :] == sim_tr.y_branches[1:5, 1, :, :]
+        end
+
+        sim_te = simulate_action_dataset(4; seed = 302, include_combined = true, disruptions = DISRUPTION_NAMES)
+        @test size(sim_te.act_plans) == (ACT_DIM, 4, 5, TREE_K, 4)
+        @test sim_te.plan_names == collect(ACTION_PLANS_TEST)
+        for dname in DISRUPTION_NAMES
+            dname === :clean && continue
+            @test haskey(sim_te.disruptions, dname)
+            @test all(isfinite, sim_te.disruptions[dname].x_uni)
+            @test size(sim_te.disruptions[dname].x_uni) == size(sim_te.x_uni)
+        end
+
+        # 6b. Misspecified causal Renewal baseline monotonicity under contact reduction
+        cm_flat = reshape(sim_te.c_mack_now, 5, TREE_K * 4)
+        ap_flat = reshape(sim_te.act_plans, ACT_DIM, 4, 5, TREE_K * 4)
+        ren_log = compute_misspecified_renewal_base(cm_flat, ap_flat)
+        @test size(ren_log) == (N_HORIZONS, 5, TREE_K * 4)
+        @test all(isfinite, ren_log)
+        @test all(ren_log[6:9, 2, :] .<= ren_log[6:9, 1, :] .+ 1.0f-5)
+
+        # 6c. Zygote gradient finiteness for ActionEpiJEPA (constant-input-free & static ablation)
+        rng = MersenneTwister(88)
+        xb = sim_tr.x_uni[:, :, :, 1:2]
+        ahb = sim_tr.act_hist[:, :, :, 1:2]
+        apb = sim_tr.act_plans[:, :, :, :, 1:2]
+        ytb = sim_tr.y_tfeats[:, :, :, :, 1:2]
+        lvb = vec(sim_tr.levels[:, 1:2])
+        eps_u = randn(rng, Float32, 8, TREE_K * 2)
+
+        for static_flag in (false, true)
+            abb = ActionEpiJEPA(; d_model = 16, d_latent_u = 8, n_heads = 2, static_to_encoder = static_flag)
+            ps_a = ComponentArray(LuxCore.initialparameters(rng, abb))
+            st_a = LuxCore.initialstates(rng, abb)
+            (lv, _), back = Zygote.pullback(p -> action_elbo_loss(abb, xb, ahb, apb, ytb, lvb, eps_u, p, st_a), ps_a)
+            @test isfinite(lv) && lv > 0.0f0
+            gs = first(back((1.0f0, nothing)))
+            @test all(isfinite, gs)
+        end
+
+        # 6d. End-to-end mini-train for :jepa, :residual_jepa, :jepa_no_whatif & :untrained_enc
+        res_model = nothing
+        for mode in (:jepa, :residual_jepa, :jepa_no_whatif, :untrained_enc)
+            acfg = ActionConfig(
+                mode = mode, d_model = 16, d_latent_u = 8, n_heads = 2, hidden_readout = 24,
+                pretrain_epochs = 2, head_epochs = 2, tree_batch_size = 2, head_batch_size = 16,
+                n_train_paths = 4, seed = 42, verbose = false,
+            )
+            am = fit_action_epijepa(sim_tr; config = acfg)
+            @test length(am.history["readout_loss"]) == 2
+            @test all(isfinite, am.history["readout_loss"])
+            if mode === :untrained_enc
+                @test isempty(am.history["backbone_loss"])
+            else
+                @test length(am.history["backbone_loss"]) == 2
+                @test all(isfinite, am.history["backbone_loss"])
+            end
+            sc_clean = evaluate_counterfactuals(am, sim_te; disruption = :clean, n_samples = 16, seed = 7)
+            sc_back = evaluate_counterfactuals(am, sim_te; disruption = :backlog, n_samples = 16, seed = 7)
+            @test isfinite(sc_clean.mean_eff_mae) && isfinite(sc_clean.by_plan[:combined].eff_mae)
+            @test isfinite(sc_back.mean_eff_mae) && 0.0 <= sc_clean.by_plan[:combined].eff_cov95 <= 1.0
+            mode === :residual_jepa && (res_model = am)
+        end
+
+        # 6e. Counterfactual inference on a SurveillanceTriangle + JLD2 checkpoint round-trip
+        series = zeros(Float64, 3, 20)
+        for t in 1:20
+            series[1, t] = 2000.0 + 300.0 * sin(2pi * t / 12)
+            series[2, t] = 1200.0 + 180.0 * sin(2pi * t / 12)
+            series[3, t] = 800.0 + 120.0 * sin(2pi * t / 12)
+        end
+        tri = SurveillanceTriangle(series; locations = ["Nat", "ProvA", "ProvB"], levels = [:country, :province, :province])
+        plans = zeros(Float32, ACT_DIM, 4, 2, 3)
+        plans[1, :, 2, :] .= 0.35f0  # Contact reduction
+        plans[4, :, 2, :] .= 1.0f0   # Active indicator
+        cfc = forecast_counterfactuals(res_model, tri, plans; plan_names = [:none, :contact], n_samples = 24, seed = 55)
+        @test size(cfc.samples) == (24, N_HORIZONS, 2, 3)
+        @test cfc.plan_names == [:none, :contact]
+        @test all(isfinite, cfc.samples)
+
+        mktempdir() do tmp
+            ck = joinpath(tmp, "test_action_epijepa.jld2")
+            save_model(ck, res_model)
+            loaded = load_model(ck)
+            @test loaded isa ActionJEPAModel
+            cfc2 = forecast_counterfactuals(loaded, tri, plans; plan_names = [:none, :contact], n_samples = 24, seed = 55)
+            @test maximum(abs.(cfc.samples .- cfc2.samples)) == 0.0
+        end
+    end
 end

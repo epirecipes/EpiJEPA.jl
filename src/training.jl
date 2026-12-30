@@ -246,21 +246,21 @@ function fit_epijepa(sim::SyntheticDataset; config::TrainingConfig = TrainingCon
 end
 
 """
-    save_model(path::AbstractString, model::JEPAModel)
+    save_model(path::AbstractString, model::Union{JEPAModel, ActionJEPAModel})
 
-Serialize a fitted [`JEPAModel`](@ref) to a JLD2 checkpoint file.
+Serialize a fitted [`JEPAModel`](@ref) or [`ActionJEPAModel`](@ref) to a JLD2 checkpoint file.
 """
-function save_model(path::AbstractString, model::JEPAModel)
+function save_model(path::AbstractString, model::Union{JEPAModel, ActionJEPAModel})
     mkpath(dirname(abspath(path)))
     jldsave(path; model = model)
     return path
 end
 
 """
-    load_model(path::AbstractString) -> JEPAModel
+    load_model(path::AbstractString) -> Union{JEPAModel, ActionJEPAModel}
 
-Load a serialized [`JEPAModel`](@ref) from a JLD2 checkpoint file.
+Load a serialized [`JEPAModel`](@ref) or [`ActionJEPAModel`](@ref) from a JLD2 checkpoint file.
 """
 function load_model(path::AbstractString)
-    return JLD2.load(path, "model")::JEPAModel
+    return JLD2.load(path, "model")::Union{JEPAModel, ActionJEPAModel}
 end

@@ -1,0 +1,196 @@
+---
+title: "04. Action-Conditioned Counterfactuals & Operational Stress Resilience"
+subtitle: "Single-Pass AdaLN-Zero What-If Rollouts, Residual-JEPA-Renewal & Unseen Surveillance Disruptions"
+author: "Simon D. W. Frost"
+format: html
+---
+
+## Overview
+
+Epidemic forecasting is only half of decision support: public health teams also need **counterfactual intervention projections** (*what happens over the next 4 weeks if we reduce contacts, deploy vaccination, target hotspot districts, or combine levers?*) under noisy, disrupted surveillance feeds.
+
+In this vignette we demonstrate the action-conditioned counterfactual module in `EpiJEPA.jl`:
+
+1. **Paired Common Random Numbers (CRN) Counterfactual Outbreak Trees (`simulate_action_dataset`):** Training sees only single-lever plans (`:none`, `:contact`, `:vax`, `:focal`), while held-out evaluation introduces an **unseen out-of-distribution (OOD) nonlinear combination** (`:combined = :contact + :vax`) alongside **five unseen operational surveillance disruptions** (`:backlog`, `:holiday_gap`, `:weekly_batch`, `:region_dropout`, `:ascert_step`).
+2. **Constant-Input-Free `ActionEpiJEPA` & `Residual-JEPA-Renewal` (`fit_action_epijepa`):** Routes static scale/level covariates out of the temporal encoder, rolls all `J` counterfactual branches forward in a **single batched AdaLN-zero pass** (`AdaLNARPredictor`), regularizes latents with Stein LogDet `ScaleBalancedSACReg`, and optionally learns log-residual corrections orthogonal to a misspecified causal Renewal baseline (`compute_misspecified_renewal_base`).
+3. **Strict Representation Control (`:untrained_enc`):** Verifies that learned JEPA world-model latents improve OOD counterfactual composition and disruption resilience over an identical frozen random encoder + trained readout.
+4. **Custom Counterfactual Planning (`forecast_counterfactuals`):** Evaluates custom multi-week intervention schedules on any `SurveillanceTriangle`.
+
+```{julia}
+using EpiJEPA
+using Plots
+using Random
+using Statistics
+
+gr()
+```
+
+## 1. Paired CRN Counterfactual Training & OOD Stress Test Sets
+
+Every synthetic tree shares identical stochastic process noise (`_sample_negbin_crn`) across all `J` counterfactual branches so ground-truth intervention effects $\Delta_j = \log(1 + Y_{\text{none}}) - \log(1 + Y_j)$ isolate true causal policy impact rather than Monte Carlo noise.
+
+```{julia}
+sim_train = simulate_action_dataset(24; seed = 2026, include_combined = false)
+sim_test  = simulate_action_dataset(8; seed = 9090, include_combined = true, disruptions = DISRUPTION_NAMES)
+
+println("Training plans (seen)      : ", sim_train.plan_names)
+println("Test plans (with OOD combo): ", sim_test.plan_names)
+println("Context tensor shape       : ", size(sim_train.x_uni), "  (features, weeks, nodes, trees)")
+println("Action plan tensor shape   : ", size(sim_test.act_plans), "  (4 levers, 4 forecast wks, J plans, nodes, trees)")
+println("Unseen disruptions         : ", collect(keys(sim_test.disruptions)))
+```
+
+## 2. Fitting `ActionEpiJEPA`, `Residual-JEPA-Renewal` & Untrained Control
+
+We fit three models on the exact same `sim_train` trees (which never include `:combined` or any operational disruptions):
+
+- `:jepa`: Constant-input-free `ActionEpiJEPA` + AdaLN-zero single-pass predictor + paired counterfactual contrast loss.
+- `:residual_jepa`: `Residual-JEPA-Renewal` learning calibrated log-count and counterfactual corrections over `compute_misspecified_renewal_base`.
+- `:untrained_enc`: Frozen randomly initialized backbone + identical Stage 2 probabilistic readout.
+
+```{julia}
+base_kwargs = (
+    d_model = 24,
+    d_latent_u = 8,
+    n_heads = 4,
+    hidden_readout = 32,
+    pretrain_epochs = 4,
+    head_epochs = 6,
+    tree_batch_size = 8,
+    head_batch_size = 64,
+    n_train_paths = 6,
+    seed = 42,
+    verbose = false,
+)
+
+m_jepa = fit_action_epijepa(sim_train; config = ActionConfig(; mode = :jepa, base_kwargs...))
+m_res  = fit_action_epijepa(sim_train; config = ActionConfig(; mode = :residual_jepa, base_kwargs...))
+m_rnd  = fit_action_epijepa(sim_train; config = ActionConfig(; mode = :untrained_enc, base_kwargs...))
+
+p_loss = plot(
+    plot(m_jepa.history["backbone_loss"]; lw = 2, label = "ActionEpiJEPA", xlabel = "Epoch", ylabel = "Stage 1 Loss", title = "Self-Supervised World Model"),
+    plot(m_jepa.history["readout_loss"]; lw = 2, label = "ActionEpiJEPA", xlabel = "Epoch", ylabel = "Stage 2 Loss", title = "Counterfactual Proper Readout");
+    layout = (1, 2), size = (780, 290),
+)
+plot!(p_loss[1], m_res.history["backbone_loss"]; lw = 2, ls = :dash, label = "Residual-JEPA")
+plot!(p_loss[2], m_res.history["readout_loss"]; lw = 2, ls = :dash, label = "Residual-JEPA")
+plot!(p_loss[2], m_rnd.history["readout_loss"]; lw = 2, ls = :dot, color = :gray, label = "Untrained-Enc")
+p_loss
+```
+
+## 3. Clean & Held-Out OOD `:combined` Counterfactual Evaluation
+
+We score all three models on `sim_test` (`J = 5` plans, including held-out OOD `:combined = :contact + :vax`) using CRN-coupled trajectory draws.
+
+```{julia}
+models = [
+    ("ActionEpiJEPA", m_jepa),
+    ("Residual-JEPA", m_res),
+    ("Untrained-Enc", m_rnd),
+]
+
+println(rpad("Model", 16), rpad("MeanEffMAE", 12), rpad("OOD_Comb_MAE", 14), rpad("OOD_Comb_r", 12), rpad("OOD_Cov95", 11), "None_LogWIS")
+println("-"^77)
+clean_scores = Dict{String, CounterfactualScoreSummary}()
+for (name, mdl) in models
+    sc = evaluate_counterfactuals(mdl, sim_test; disruption = :clean, n_samples = 32, seed = 5000)
+    clean_scores[name] = sc
+    oc = sc.by_plan[:combined]
+    println(
+        rpad(name, 16),
+        rpad(round(sc.mean_eff_mae; digits = 4), 12),
+        rpad(round(oc.eff_mae; digits = 4), 14),
+        rpad(round(oc.eff_r; digits = 3), 12),
+        rpad(round(oc.eff_cov95; digits = 3), 11),
+        round(sc.none_log_wis; digits = 4),
+    )
+end
+```
+
+## 4. Zero-Retraining Operational Disruption Stress Harness
+
+Without any retraining or disruption augmentation, we evaluate the exact same frozen models across all five unseen surveillance disruptions (`:backlog`, `:holiday_gap`, `:weekly_batch`, `:region_dropout`, `:ascert_step`).
+
+```{julia}
+dis_list = collect(DISRUPTION_NAMES)
+mae_mat = zeros(Float64, length(dis_list), length(models))
+
+println(rpad("Disruption", 17), join([rpad(name, 16) for (name, _) in models]))
+println("-"^65)
+for (di, dname) in enumerate(dis_list)
+    row_vals = String[]
+    for (mi, (_, mdl)) in enumerate(models)
+        sc = evaluate_counterfactuals(mdl, sim_test; disruption = dname, n_samples = 32, seed = 5000)
+        mae_mat[di, mi] = sc.mean_eff_mae
+        push!(row_vals, rpad(round(sc.mean_eff_mae; digits = 4), 16))
+    end
+    println(rpad(String(dname), 17), join(row_vals))
+end
+
+p_stress = plot(
+    size = (760, 340),
+    xlabel = "Operational Surveillance Disruption",
+    ylabel = "Mean Counterfactual Effect MAE (lower is better)",
+    title = "Zero-Retraining Counterfactual Resilience Across Unseen Disruptions",
+    xticks = (1:length(dis_list), String.(dis_list)),
+    legend = :topright,
+)
+colors = [:steelblue, :darkorange, :gray]
+markers = [:circle, :diamond, :utriangle]
+for (mi, (name, _)) in enumerate(models)
+    plot!(p_stress, 1:length(dis_list), mae_mat[:, mi]; lw = 2.2, marker = markers[mi], ms = 5, color = colors[mi], label = name)
+end
+p_stress
+```
+
+## 5. Single-Pass Counterfactual Planning on a `SurveillanceTriangle`
+
+Finally, we demonstrate how to pass any settled or delayed `SurveillanceTriangle` together with custom 4-week action schedules `(4, 4, J, K)` directly into `forecast_counterfactuals` to compare CRN-coupled trajectories in a single pass.
+
+```{julia}
+rng = MersenneTwister(321)
+T_hist = 20
+series = zeros(Float64, 3, T_hist)
+for t in 1:T_hist
+    growth = exp(0.11 * (t - 10))
+    series[2, t] = round(280.0 * growth + 18.0 * randn(rng))
+    series[3, t] = round(170.0 * growth + 12.0 * randn(rng))
+    series[1, t] = series[2, t] + series[3, t]
+end
+
+tri = SurveillanceTriangle(
+    series;
+    locations = ["National", "Region A", "Region B"],
+    levels = [:country, :province, :province],
+)
+
+# Compare 4 counterfactual plans: :none, :contact, :vax, and OOD :combined
+plan_names = [:none, :contact, :vax, :combined]
+plans = zeros(Float32, ACT_DIM, 4, 4, 3)
+# Plan 2: 35% contact reduction
+plans[1, :, 2, :] .= 0.35f0; plans[4, :, 2, :] .= 1.0f0
+# Plan 3: 10%/wk vaccination campaign
+plans[2, :, 3, :] .= 0.10f0; plans[4, :, 3, :] .= 1.0f0
+# Plan 4: OOD combined contact + vaccination
+plans[1, :, 4, :] .= 0.35f0; plans[2, :, 4, :] .= 0.10f0; plans[4, :, 4, :] .= 1.0f0
+
+cfc = forecast_counterfactuals(m_res, tri, plans; plan_names = plan_names, n_samples = 100, seed = 77)
+
+p_cf = plot(
+    size = (760, 360),
+    xlabel = "Horizon (weeks relative to forecast origin)",
+    ylabel = "Weekly Cases (National)",
+    title = "CRN-Coupled Counterfactual Intervention Trajectories (Residual-JEPA-Renewal)",
+    legend = :topleft,
+)
+p_cols = [:black, :steelblue, :forestgreen, :crimson]
+for (j, pname) in enumerate(cfc.plan_names)
+    s_mat = cfc.samples[:, :, j, 1]  # (M, 9)
+    med = [median(view(s_mat, :, h)) for h in 1:N_HORIZONS]
+    q05 = [quantile(view(s_mat, :, h), 0.05) for h in 1:N_HORIZONS]
+    q95 = [quantile(view(s_mat, :, h), 0.95) for h in 1:N_HORIZONS]
+    plot!(p_cf, cfc.horizons, med; ribbon = (med .- q05, q95 .- med), fillalpha = 0.14, lw = 2.2, color = p_cols[j], label = String(pname))
+end
+vline!(p_cf, [-0.5]; color = :gray, ls = :dash, label = "Intervention onset")
+p_cf
+```
