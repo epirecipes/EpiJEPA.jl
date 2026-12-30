@@ -37,18 +37,18 @@ function MultiPathogenJEPA(; d_model::Int = 64, d_latent_u::Int = 16, n_heads::I
     return MultiPathogenJEPA(
         d_model, d_latent_u,
         MultiDepthTemporalEncoder(N_UNI_FEATS, d_model, n_heads),
-        TransformerBlockLux(d_model, n_heads; ffn_mult = 2),
-        TransformerBlockLux(d_model, n_heads; ffn_mult = 2),
+        TransformerBlockLux(d_model, n_heads; ffn_mult = 3),
+        TransformerBlockLux(d_model, n_heads; ffn_mult = 3),
         Dense(2 * d_model => d_model, NNlib.sigmoid),
-        LayerNorm((d_model,)),
+        LayerNorm((d_model,); dims = 1),
         CompleteWeekTargetEncoder(4, d_model, n_heads),
         AutoregressiveHorizonPredictor(d_model, n_heads),
-        Chain(Dense(d_model => d_model, NNlib.gelu), Dense(d_model => d_model)),
-        Chain(Dense(2 * d_model => d_model, NNlib.gelu), Dense(d_model => 2 * d_latent_u)),
-        Chain(Dense(3 * d_model => d_model, NNlib.gelu), Dense(d_model => 2 * d_latent_u)),
-        Chain(Dense(d_latent_u => d_model, NNlib.gelu), Dense(d_model => d_model)),
-        Chain(Dense(d_latent_u => d_model, NNlib.gelu), Dense(d_model => d_model)),
-        Chain(Dense(d_model => div(d_model, 2), NNlib.gelu), Dense(div(d_model, 2) => 3)),
+        Chain(Dense(d_model => d_model, gelu_erf), Dense(d_model => d_model)),
+        Chain(Dense(2 * d_model => d_model, gelu_erf), Dense(d_model => 2 * d_latent_u)),
+        Chain(Dense(3 * d_model => d_model, gelu_erf), Dense(d_model => 2 * d_latent_u)),
+        Chain(Dense(d_latent_u => d_model, gelu_erf), Dense(d_model => d_model)),
+        Chain(Dense(d_latent_u => d_model, gelu_erf), Dense(d_model => d_model)),
+        Chain(Dense(d_model => div(d_model, 2), gelu_erf), Dense(div(d_model, 2) => 3)),
     )
 end
 
@@ -160,19 +160,19 @@ function RegimeMoEJEPA(; d_model::Int = 64, d_latent_u::Int = 16, n_heads::Int =
     return RegimeMoEJEPA(
         d_model, d_latent_u,
         MultiDepthTemporalEncoder(N_UNI_FEATS, d_model, n_heads),
-        TransformerBlockLux(d_model, n_heads; ffn_mult = 2),
-        TransformerBlockLux(d_model, n_heads; ffn_mult = 2),
+        TransformerBlockLux(d_model, n_heads; ffn_mult = 3),
+        TransformerBlockLux(d_model, n_heads; ffn_mult = 3),
         Dense(2 * d_model => d_model, NNlib.sigmoid),
-        LayerNorm((d_model,)),
-        Chain(Dense(2 * d_model + N_DYN_STATS + N_PROMPT_DIM => d_model), LayerNorm((d_model,)), NNlib.gelu, Dense(d_model => N_EXPERTS)),
+        LayerNorm((d_model,); dims = 1),
+        Chain(Dense(2 * d_model + N_DYN_STATS + N_PROMPT_DIM => d_model), LayerNorm((d_model,); dims = 1), gelu_erf, Dense(d_model => N_EXPERTS)),
         CompleteWeekTargetEncoder(4, d_model, n_heads),
         AutoregressiveHorizonPredictor(d_model, n_heads),
-        Chain(Dense(d_model => d_model, NNlib.gelu), Dense(d_model => d_model)),
-        Chain(Dense(2 * d_model + N_EXPERTS + N_DYN_STATS => d_model, NNlib.gelu), Dense(d_model => 2 * d_latent_u)),
-        Chain(Dense(3 * d_model + N_EXPERTS + N_DYN_STATS => d_model, NNlib.gelu), Dense(d_model => 2 * d_latent_u)),
-        Chain(Dense(d_latent_u => d_model, NNlib.gelu), Dense(d_model => d_model)),
-        Chain(Dense(d_latent_u => d_model, NNlib.gelu), Dense(d_model => d_model)),
-        Chain(Dense(d_model => div(d_model, 2), NNlib.gelu), Dense(div(d_model, 2) => 3)),
+        Chain(Dense(d_model => d_model, gelu_erf), Dense(d_model => d_model)),
+        Chain(Dense(2 * d_model + N_EXPERTS + N_DYN_STATS => d_model, gelu_erf), Dense(d_model => 2 * d_latent_u)),
+        Chain(Dense(3 * d_model + N_EXPERTS + N_DYN_STATS => d_model, gelu_erf), Dense(d_model => 2 * d_latent_u)),
+        Chain(Dense(d_latent_u => d_model, gelu_erf), Dense(d_model => d_model)),
+        Chain(Dense(d_latent_u => d_model, gelu_erf), Dense(d_model => d_model)),
+        Chain(Dense(d_model => div(d_model, 2), gelu_erf), Dense(div(d_model, 2) => 3)),
     )
 end
 
@@ -289,14 +289,14 @@ function ScaleEquivariantReadout(; d_model::Int = 64, hidden::Int = 96, use_moe:
     return ScaleEquivariantReadout(
         d_model, use_moe,
         Chain(
-            Dense(in_dim => hidden), LayerNorm((hidden,)), NNlib.gelu,
-            Dense(hidden => hidden), LayerNorm((hidden,)), NNlib.gelu,
+            Dense(in_dim => hidden), LayerNorm((hidden,); dims = 1), gelu_erf,
+            Dense(hidden => hidden), LayerNorm((hidden,); dims = 1), gelu_erf,
         ),
         Dense(hidden => out_heads),
         Dense(hidden => out_heads),
         Dense(hidden => out_heads),
         Dense(hidden => 1),
-        Chain(Dense(3 * d_model + 5 + extra => hidden), LayerNorm((hidden,)), NNlib.gelu, Dense(hidden => 23)),
+        Chain(Dense(3 * d_model + 5 + extra => hidden), LayerNorm((hidden,); dims = 1), gelu_erf, Dense(hidden => 23)),
     )
 end
 
@@ -419,9 +419,9 @@ function forward_readout(
     delta_mu = clamp.(base_dm .+ m_shift, -5.5f0, 5.5f0)  # (H, M, N)
     h_mult = reshape(exp.(clamp.(ps.h_spread_log * lv_oh, -1.4f0, 0.7f0)), H, 1, N)
 
-    sig_now = (NNlib.softplus.(sn_s[1:5, :, :]) .* 0.28f0 .+ 0.008f0) .* h_mult[1:5, :, :] .* (r.use_moe ? e_mult[1:5, :, :] : 1.0f0)
+    sig_now = (NNlib.softplus.(sn_s[1:5, :, :]) .* 0.30f0 .+ 0.008f0) .* h_mult[1:5, :, :] .* (r.use_moe ? e_mult[1:5, :, :] : 1.0f0)
     sig_now = sig_now .* reshape(0.04f0 .+ 0.96f0 .* is_delayed, 1, 1, N)
-    sig_fc = (NNlib.softplus.(sf_s[6:9, :, :]) .* 0.26f0 .+ 0.010f0) .* h_mult[6:9, :, :] .* (r.use_moe ? e_mult[6:9, :, :] : 1.0f0)
+    sig_fc = (NNlib.softplus.(sf_s[6:9, :, :]) .* 0.28f0 .+ 0.012f0) .* h_mult[6:9, :, :] .* (r.use_moe ? e_mult[6:9, :, :] : 1.0f0)
     sigma_obs = cat(sig_now, sig_fc; dims = 1)  # (9, M, N)
 
     logit_pos = dropdims(mean(dropdims(ph_raw; dims = 1); dims = 2); dims = 2)  # (9, N)

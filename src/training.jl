@@ -87,9 +87,9 @@ function fit_epijepa(sim::SyntheticDataset; config::TrainingConfig = TrainingCon
     for ep in 1:config.pretrain_epochs
         lr_cur = config.lr_backbone * Float32(0.5 * (1.0 + cos(pi * (ep - 1) / max(config.pretrain_epochs, 1))))
         Optimisers.adjust!(opt_st_bb; eta = max(lr_cur, 1.0f-5))
-        kl_b = config.kl_beta * Float32(min(1.0, ep / 6.0))
-        vw = config.vis_weight * Float32(min(1.0, ep / 5.0))
-        pw = config.probe_weight * Float32(min(1.0, ep / 5.0))
+        kl_b = config.kl_beta * Float32(min(1.0, ep / 8.0))
+        vw = config.vis_weight * Float32(min(1.0, ep / 6.0))
+        pw = config.probe_weight * Float32(min(1.0, ep / 6.0))
 
         perm = randperm(rng, n_trees)
         ep_losses = Float64[]

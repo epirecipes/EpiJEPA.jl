@@ -2,11 +2,29 @@
 scale-equivariant All-4-Endpoint proper scoring loss (`QL_23`, Energy Score, Soft-PIT, Trend RPS,
 Presence BCE, amortized `wk R_t`) — 100% Zygote-differentiable."""
 
+function _single_logdet_sacreg(zl::Matrix{Float32}; eps::Float32 = 2.0f-3, var_weight::Float32 = 1.5f0, offdiag_weight::Float32 = 0.25f0)
+    D, M = size(zl)
+    M < max(div(D, 2), 16) && return 0.0f0
+    zc = zl .- mean(zl; dims = 2)
+    cov = (zc * transpose(zc)) ./ Float32(max(M - 1, 1))
+    I_D = ChainRulesCore.ignore_derivatives(() -> Float32.(I(D)))
+    cov_reg = cov .+ eps .* I_D
+    ld = logdet(cov_reg)
+    tr_v = tr(cov_reg)
+    ld_div = (tr_v - ld - Float32(D)) / Float32(D)
+    sd = sqrt.(max.(diag(cov), 1.0f-6))
+    v_loss = mean(NNlib.relu.(1.0f0 .- sd) .^ 2)
+    off = cov .* (1.0f0 .- I_D)
+    c_loss = sum(off .^ 2) / Float32(D)
+    return ld_div + var_weight * v_loss + offdiag_weight * c_loss
+end
+
 """
     scale_balanced_sacreg(z::Array{Float32,3}, levels::Vector{Int}; eps=2f-3, var_weight=1.5f0, offdiag_weight=0.25f0) -> Float32
 
-Per-scale spectral/covariance anti-collapse regularizer (`ScaleBalancedSACReg`) preventing
-dimensional collapse across hierarchical geographic levels `(country, province, local)`.
+Per-scale Stein LogDet spectral anti-collapse regularizer (`ScaleBalancedSACReg`) matching λ-JEPA
+and Experiments 18–20: applies `(tr(Σ) - logdet(Σ) - D)/D + var_weight*relu(1-sd)² + offdiag_weight*off²/D`
+across the full batch as well as separately on local nodes (`lv == 3`) and macro nodes (`lv <= 2`).
 """
 function scale_balanced_sacreg(
     z::Array{Float32,3},
@@ -16,24 +34,17 @@ function scale_balanced_sacreg(
     offdiag_weight::Float32 = 0.25f0,
 )
     D, L, N = size(z)
-    total = 0.0f0
-    n_groups = 0
-    for lv in 1:3
-        idxs = ChainRulesCore.ignore_derivatives(() -> findall(==(lv), levels))
-        length(idxs) < 2 && continue
-        zl = reshape(z[:, :, idxs], D, L * length(idxs))  # (D, M_lv)
-        M_lv = size(zl, 2)
-        zc = zl .- mean(zl; dims = 2)
-        sd = sqrt.(mean(zc .^ 2; dims = 2) .+ eps)
-        v_loss = mean(NNlib.relu.(1.0f0 .- sd))
-        cov = (zc * transpose(zc)) ./ Float32(max(M_lv - 1, 1))
-        diag_mask = ChainRulesCore.ignore_derivatives(() -> Float32.(I(D)))
-        off = cov .* (1.0f0 .- diag_mask)
-        c_loss = sum(off .^ 2) / Float32(D)
-        total = total + var_weight * v_loss + offdiag_weight * c_loss
-        n_groups += 1
+    z_all = reshape(z, D, L * N)
+    loss = _single_logdet_sacreg(z_all; eps = eps, var_weight = var_weight, offdiag_weight = offdiag_weight)
+    hz_idx = ChainRulesCore.ignore_derivatives(() -> findall(==(3), levels))
+    mac_idx = ChainRulesCore.ignore_derivatives(() -> findall(<=(2), levels))
+    if length(hz_idx) >= 32
+        loss = 0.5f0 * loss + 0.35f0 * _single_logdet_sacreg(reshape(z[:, :, hz_idx], D, L * length(hz_idx)); eps = eps, var_weight = var_weight, offdiag_weight = offdiag_weight)
     end
-    return n_groups > 0 ? (total / Float32(n_groups)) : 0.0f0
+    if length(mac_idx) >= 32
+        loss = loss + 0.35f0 * _single_logdet_sacreg(reshape(z[:, :, mac_idx], D, L * length(mac_idx)); eps = eps, var_weight = var_weight, offdiag_weight = offdiag_weight)
+    end
+    return loss
 end
 
 @inline function _smooth_l1(a, b; beta::Float32 = 1.0f0)
@@ -66,7 +77,7 @@ function backbone_elbo_loss(
 
     y_flat = reshape(y_tfeats, 4, N_HORIZONS, N)
     z_tgt, st_tg = m.target_enc(y_flat, ps.target_enc, st.target_enc)
-    z_tgt_det = Zygote.dropgrad(z_tgt)
+    z_tgt_det = ChainRulesCore.ignore_derivatives(z_tgt)
 
     ctx_last = z_ctx[:, end, :]
     ctx_mean = dropdims(mean(z_ctx; dims = 2); dims = 2)
@@ -128,7 +139,7 @@ function backbone_elbo_loss(
 
     y_flat = reshape(y_tfeats, 4, N_HORIZONS, N)
     z_tgt, st_tg = m.target_enc(y_flat, ps.target_enc, st.target_enc)
-    z_tgt_det = Zygote.dropgrad(z_tgt)
+    z_tgt_det = ChainRulesCore.ignore_derivatives(z_tgt)
 
     ds_flat = reshape(dyn_stats, N_DYN_STATS, N)
     ctx_last = z_ctx[:, end, :]
@@ -271,11 +282,11 @@ function readout_proper_loss(
     pin_n_n = vec(mean(max.(taus .* diff_n, (taus .- 1.0f0) .* diff_n); dims = (1, 2)))
     pin_n = mean(pin_n_n .* w_lv)
 
-    # 2. Multivariate Energy Score on log1p trajectories
+    # 2. Exact Multivariate Energy Score on log1p trajectories (full M x M pairwise cdist)
     d1 = vec(mean(sqrt.(sum((s_log .- reshape(y_log, H, 1, N)) .^ 2; dims = 1) .+ 1.0f-6); dims = 2))
-    # Subsampled antithetic pair spread O(M) unbiased estimate of E||X - X'||
-    half = div(M, 2)
-    d2 = vec(mean(sqrt.(sum((s_log[:, 1:half, :] .- s_log[:, (half + 1):(2 * half), :]) .^ 2; dims = 1) .+ 1.0f-6); dims = 2))
+    s_i = reshape(s_log, H, M, 1, N)
+    s_j = reshape(s_log, H, 1, M, N)
+    d2 = vec(mean(sqrt.(sum((s_i .- s_j) .^ 2; dims = 1) .+ 1.0f-6); dims = (2, 3)))
     es_loss = mean((d1 .- 0.5f0 .* d2) .* w_lv)
 
     # 3. Differentiable 11-range Soft-PIT calibration regularizer

@@ -71,17 +71,17 @@ function score_energy(samples::AbstractMatrix{<:Real}, y_true::AbstractVector{<:
 end
 
 """
-    score_trend_rps(s_future::AbstractVector{<:Real}, s_base::AbstractVector{<:Real}, y_future::Real, y_base::Real; threshold=0.25) -> Float64
+    score_trend_rps(s_future::AbstractVector{<:Real}, s_base::AbstractVector{<:Real}, y_future::Real, y_base::Real; threshold=TREND_THRESHOLD) -> Float64
 
 Exact 3-category ordinal Ranked Probability Score (`decrease / stable / increase`) comparing
-horizon `h >= 0` against `h = -1`.
+horizon `h >= 0` against `h = -1` (default ±10% Hubverse threshold `TREND_THRESHOLD`).
 """
 function score_trend_rps(
     s_future::AbstractVector{<:Real},
     s_base::AbstractVector{<:Real},
     y_future::Real,
     y_base::Real;
-    threshold::Float64 = 0.25,
+    threshold::Float64 = TREND_THRESHOLD,
 )
     M = length(s_future)
     p_dec = 0.0
