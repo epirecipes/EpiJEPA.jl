@@ -16,6 +16,16 @@ function _augment_context(rng::AbstractRNG, x_uni::Array{Float32,4})
     return x_aug
 end
 
+function _interleave_antithetic(a::Array{Float32,3})
+    D, H, N = size(a)
+    out = Array{Float32,3}(undef, D, 2 * H, N)
+    @views for m in 1:H
+        out[:, 2m - 1, :] .= a[:, m, :]
+        out[:, 2m, :] .= .-a[:, m, :]
+    end
+    return out
+end
+
 function _sample_t_scale_now(rng::AbstractRNG, dfs::Vector{Float32}, half::Int)
     N = length(dfs)
     ts = Array{Float32,3}(undef, 5, 2 * half, N)
@@ -26,8 +36,8 @@ function _sample_t_scale_now(rng::AbstractRNG, dfs::Vector{Float32}, half::Int)
         for m in 1:half, h in 1:5
             g = max(rand(rng, gdist), 0.15)
             val = Float32(sqrt(num / g))
-            ts[h, m, n] = val
-            ts[h, half + m, n] = val
+            ts[h, 2m - 1, n] = val
+            ts[h, 2m, n] = val
         end
     end
     return ts
@@ -210,13 +220,13 @@ function fit_epijepa(sim::SyntheticDataset; config::TrainingConfig = TrainingCon
 
             # Antithetic latent trajectory draws (frozen backbone)
             eps_h = randn(rng, Float32, config.d_latent_u, half_m, bs_h)
-            eps_u = cat(eps_h, -eps_h; dims = 2)
+            eps_u = _interleave_antithetic(eps_h)
             u_paths = reshape(mup, config.d_latent_u, 1, bs_h) .+ reshape(exp.(0.5f0 .* lvp), config.d_latent_u, 1, bs_h) .* eps_u
             h_paths, _ = modulate_latents_paths(backbone, zb, u_paths, ps_bb, st_bb_eval)
 
             zh_obs = randn(rng, Float32, N_HORIZONS, half_m, bs_h)
-            z_raw = cat(zh_obs, -zh_obs; dims = 2)
-            dfs_now = get_now_df(ps_ro, lv_oh)
+            z_raw = _interleave_antithetic(zh_obs)
+            dfs_now = get_now_df(st_ro, lv_oh)
             t_scale_now = _sample_t_scale_now(rng, dfs_now, half_m)
 
             (loss_v, st_ro), back = Zygote.pullback(ps_ro) do p
@@ -245,22 +255,79 @@ function fit_epijepa(sim::SyntheticDataset; config::TrainingConfig = TrainingCon
     )
 end
 
+function _build_jepa_components(config::TrainingConfig)
+    use_moe = config.architecture === :moe
+    backbone = if use_moe
+        RegimeMoEJEPA(; d_model = config.d_model, d_latent_u = config.d_latent_u, n_heads = config.n_heads)
+    else
+        MultiPathogenJEPA(; d_model = config.d_model, d_latent_u = config.d_latent_u, n_heads = config.n_heads)
+    end
+    readout = ScaleEquivariantReadout(; d_model = config.d_model, hidden = config.hidden_readout, use_moe = use_moe)
+    return backbone, readout
+end
+
+function _build_action_components(config::ActionConfig)
+    backbone = ActionEpiJEPA(;
+        d_model = config.d_model, d_latent_u = config.d_latent_u,
+        n_heads = config.n_heads, static_to_encoder = (config.mode === :jepa_static_enc),
+    )
+    readout = ScaleEquivariantActionReadout(;
+        d_model = config.d_model, hidden = config.hidden_readout, residual_mode = (config.mode === :residual_jepa),
+    )
+    return backbone, readout
+end
+
 """
     save_model(path::AbstractString, model::Union{JEPAModel, ActionJEPAModel})
 
-Serialize a fitted [`JEPAModel`](@ref) or [`ActionJEPAModel`](@ref) to a JLD2 checkpoint file.
+Serialize a fitted [`JEPAModel`](@ref) or [`ActionJEPAModel`](@ref) to a portable versioned
+(`schema_version = 2`) JLD2 checkpoint storing configuration, parameters, states, and history
+(reconstructing `Lux.jl` layer structs cleanly on load).
 """
 function save_model(path::AbstractString, model::Union{JEPAModel, ActionJEPAModel})
     mkpath(dirname(abspath(path)))
-    jldsave(path; model = model)
+    mtype = model isa JEPAModel ? :jepa : :action_jepa
+    jldsave(
+        path;
+        schema_version = 2,
+        model_type = mtype,
+        config = model.config,
+        ps_backbone = model.ps_backbone,
+        st_backbone = model.st_backbone,
+        ps_readout = model.ps_readout,
+        st_readout = model.st_readout,
+        history = model.history,
+    )
     return path
 end
 
 """
     load_model(path::AbstractString) -> Union{JEPAModel, ActionJEPAModel}
 
-Load a serialized [`JEPAModel`](@ref) or [`ActionJEPAModel`](@ref) from a JLD2 checkpoint file.
+Load a serialized [`JEPAModel`](@ref) or [`ActionJEPAModel`](@ref) from a versioned JLD2 checkpoint
+(supports both portable `schema_version = 2` checkpoints and legacy `schema_version = 1` files).
 """
 function load_model(path::AbstractString)
-    return JLD2.load(path, "model")::Union{JEPAModel, ActionJEPAModel}
+    return jldopen(path, "r") do f
+        if haskey(f, "schema_version") && f["schema_version"] == 2
+            mtype = f["model_type"]
+            cfg = f["config"]
+            ps_bb, st_bb = f["ps_backbone"], f["st_backbone"]
+            ps_ro, st_ro = f["ps_readout"], f["st_readout"]
+            hist = f["history"]
+            if mtype === :jepa
+                bb, ro = _build_jepa_components(cfg)
+                return JEPAModel(bb, ps_bb, st_bb, ro, ps_ro, st_ro, cfg, hist)
+            elseif mtype === :action_jepa
+                bb, ro = _build_action_components(cfg)
+                return ActionJEPAModel(bb, ps_bb, st_bb, ro, ps_ro, st_ro, cfg, hist)
+            else
+                throw(ArgumentError("Unsupported checkpoint model_type: $mtype"))
+            end
+        elseif haskey(f, "model")
+            return f["model"]::Union{JEPAModel, ActionJEPAModel}
+        else
+            throw(ArgumentError("Unrecognized EpiJEPA checkpoint schema in $path"))
+        end
+    end
 end

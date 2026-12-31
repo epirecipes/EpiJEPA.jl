@@ -95,5 +95,13 @@ ev_ren  = evaluate_forecasts(bl.renewal_ar1, truth; eval_horizons = 0:3, baselin
 println("EpiJEPA        -> WIS=$(round(ev_jepa.wis; digits=1)), relWIS=$(round(ev_jepa.rel_wis; digits=3)), Cov95=$(round(ev_jepa.cov95; digits=2)), relES=$(round(ev_jepa.rel_es; digits=3))")
 println("Causal-Renewal -> WIS=$(round(ev_ren.wis; digits=1)), relWIS=$(round(ev_ren.rel_wis; digits=3)), Cov95=$(round(ev_ren.cov95; digits=2)), relES=$(round(ev_ren.rel_es; digits=3))")
 
+# Portable versioned JLD2 checkpoint round-trip
+mktempdir() do tmp
+    ckpt = save_model(joinpath(tmp, "epijepa_demo.jld2"), model)
+    reloaded = load_model(ckpt)
+    fc_reloaded = forecast(reloaded, tri; n_samples = 100, seed = 42)
+    println("Checkpoint round-trip max|diff| = ", maximum(abs.(fc.samples .- fc_reloaded.samples)))
+end
+
 plot(fc; location = 1, truth = truth[:, 1], size = (720, 360))
 ```

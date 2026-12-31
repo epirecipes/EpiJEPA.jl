@@ -46,11 +46,23 @@ tri_del = make_delayed_triangle(
     parent_idxs = [1, 1, 1, 1],
 )
 
+# Simulate a sudden lag-0 reporting outage on the latest closed week (week 24 -> 0 reported)
+v_outage = copy(v_lag)
+v_outage[1, :, 24] .= 0.0
+tri_out = make_delayed_triangle(
+    v_outage, 25;
+    locations = ["Country", "Prov 1", "Prov 2", "Prov 3"],
+    levels = [:country, :province, :province, :province],
+    parent_idxs = [1, 1, 1, 1],
+)
+
 mk = compute_causal_mack_and_anchor(tri_del)
+mk_out = compute_causal_mack_and_anchor(tri_out)
 println("Truncated observed h=-5..-1 (Country): ", round.(tri_del.c_releases[1, 1, 12:16]; digits = 1))
 println("EB-Mack completed h=-5..-1 (Country) : ", round.(mk.c_mack[1, 12:16]; digits = 1))
+println("Outage observed   h=-5..-1 (Country) : ", round.(tri_out.c_releases[1, 1, 12:16]; digits = 1))
+println("Outage anchor (count, safeguarded)   : ", round(expm1(mk_out.log_anchor[1]); digits = 1))
 println("Ground truth      h=-5..-1 (Country) : ", round.(true_counts[1, 20:24]; digits = 1))
-println("Adaptive log_anchor (count)          : ", round(expm1(mk.log_anchor[1]); digits = 1))
 ```
 
 ## 2. Joint Nowcasting + Forecasting with `EpiJEPA` vs. Baselines
@@ -65,26 +77,38 @@ cfg = TrainingConfig(
 model = fit_epijepa(sim; config = cfg)
 
 fc_jepa = forecast(model, tri_del; n_samples = 100, seed = 42)
+fc_out  = forecast(model, tri_out; n_samples = 100, seed = 42)
 fc_pers = persistence_baseline(tri_del; n_samples = 100, seed = 42)
 bl = causal_mack_renewal(tri_del; n_samples = 100, seed = 42)
 
 truth = true_counts[:, 20:28]'  # h = -5..+3
 ev_j = evaluate_forecasts(fc_jepa, truth; eval_horizons = -2:3, baseline = fc_pers)
+ev_o = evaluate_forecasts(fc_out,  truth; eval_horizons = -2:3, baseline = fc_pers)
 ev_r = evaluate_forecasts(bl.renewal_ar1, truth; eval_horizons = -2:3, baseline = fc_pers)
 
 println("Delayed Nowcast+Forecast (h = -2..+3):")
-println("  EpiJEPA        -> WIS=$(round(ev_j.wis; digits=1)), relWIS=$(round(ev_j.rel_wis; digits=3)), Cov95=$(round(ev_j.cov95; digits=2))")
-println("  Causal-Renewal -> WIS=$(round(ev_r.wis; digits=1)), relWIS=$(round(ev_r.rel_wis; digits=3)), Cov95=$(round(ev_r.cov95; digits=2))")
+println("  EpiJEPA (Clean)  -> WIS=$(round(ev_j.wis; digits=1)), relWIS=$(round(ev_j.rel_wis; digits=3)), Cov95=$(round(ev_j.cov95; digits=2))")
+println("  EpiJEPA (Outage) -> WIS=$(round(ev_o.wis; digits=1)), relWIS=$(round(ev_o.rel_wis; digits=3)), Cov95=$(round(ev_o.cov95; digits=2))")
+println("  Causal-Renewal   -> WIS=$(round(ev_r.wis; digits=1)), relWIS=$(round(ev_r.rel_wis; digits=3)), Cov95=$(round(ev_r.cov95; digits=2))")
 
 plot(fc_jepa; location = 1, truth = truth[:, 1], title = "Real-Time Delayed Nowcast + Forecast (Country)", size = (720, 360))
 ```
 
-## 3. Automated Future-Data Perturbation Audit
+## 3. Automated Causal Invariance Audits (Temporal Mask + Delayed Vintages)
 
-Every forecasting model in `EpiJEPA.jl` can be certified bit-for-bit leak-free by scrambling all observations strictly after the forecast origin by `+9,999` and confirming `max|diff| == 0.0`:
+`audit_causal_invariance` verifies both (1) causal attention prefix invariance (perturbing the final context week leaves strictly earlier encoder tokens unchanged) and (2) delayed vintage isolation (perturbing every future event week and every unavailable future vintage inside `v_lag` before triangle slicing produces `max|diff| == 0.0`):
 
 ```{julia}
-max_diff = audit_causal_invariance(model, true_counts, 25; seed = 999, perturb = 9999.0)
-println("Future-Data Perturbation Audit max|diff| = ", max_diff)
-@assert max_diff == 0.0
+diff_prefix = audit_causal_invariance(model, true_counts, 25; seed = 999, perturb = 9999.0)
+diff_vintage = audit_causal_invariance(
+    model, v_lag, 25;
+    locations = ["Country", "Prov 1", "Prov 2", "Prov 3"],
+    levels = [:country, :province, :province, :province],
+    parent_idxs = [1, 1, 1, 1],
+    seed = 999, perturb = 9999.0,
+)
+println("Causal prefix-mask audit max|diff| = ", diff_prefix)
+println("Delayed vintage-panel audit max|diff| = ", diff_vintage)
+@assert diff_prefix == 0.0
+@assert diff_vintage == 0.0
 ```

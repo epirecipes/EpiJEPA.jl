@@ -3,7 +3,6 @@
   - `TransformerBlockLux` (Pre-LayerNorm transformer encoder block)
   - `CrossAttentionBlockLux` (Pre-LayerNorm cross-attention decoder block)
   - `MultiDepthTemporalEncoder` (V-JEPA 2.1 multi-depth shallow + deep fusion)
-  - `CrossLocationGraphBlock` (`AllPairs` spatial graph attention across locations in a tree)
   - `AutoregressiveHorizonPredictor` (Phase 1 nowcast de-truncation -> Phase 2 AR rollout `h = 0..+3`)
   - `CompleteWeekTargetEncoder` (observation-only target patch encoder)
 """

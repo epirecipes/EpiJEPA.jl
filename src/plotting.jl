@@ -57,3 +57,34 @@
         end
     end
 end
+
+@recipe function f(cfc::CounterfactualForecast; location = 1, plans = nothing, show_ribbon = true)
+    hs = cfc.horizons
+    plan_idxs = isnothing(plans) ? collect(eachindex(cfc.plan_names)) : Int[findfirst(==(p), cfc.plan_names) for p in plans]
+    any(isnothing, plan_idxs) && throw(ArgumentError("One or more requested plans not found in $(cfc.plan_names)"))
+
+    xlabel --> "Horizon (weeks relative to forecast origin)"
+    ylabel --> "Weekly Count"
+    title  --> "ActionEpiJEPA Counterfactuals — $(cfc.locations[location])"
+    legend --> :topleft
+
+    palette_cols = [:black, :steelblue, :forestgreen, :darkorange, :crimson, :purple]
+    for (ci, j) in enumerate(plan_idxs)
+        s_mat = @view cfc.samples[:, :, j, location]
+        q05 = Float64[quantile(view(s_mat, :, h), 0.05) for h in eachindex(hs)]
+        q50 = Float64[quantile(view(s_mat, :, h), 0.50) for h in eachindex(hs)]
+        q95 = Float64[quantile(view(s_mat, :, h), 0.95) for h in eachindex(hs)]
+        col = palette_cols[mod1(ci, length(palette_cols))]
+        @series begin
+            seriestype := :path
+            linewidth := 2.2
+            seriescolor := col
+            label := String(cfc.plan_names[j])
+            if show_ribbon
+                ribbon := (q50 .- q05, q95 .- q50)
+                fillalpha := 0.14
+            end
+            hs, q50
+        end
+    end
+end

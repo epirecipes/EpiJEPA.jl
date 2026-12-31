@@ -69,8 +69,26 @@ for (slug, gw) in diseases
         lvs = pan.levels[1:K_sub]
         pars = pan.parent_idxs[1:K_sub]
     else
-        rng_f = MersenneTwister(hash(slug))
-        counts = [max(0.0, 500.0 * exp(0.8 * sin(2pi * t / 52.0)) + 40.0 * randn(rng_f)) for k in 1:9, t in 1:200]
+        # Distinct synthetic dynamical archetypes when local Tycho CSVs are not provided
+        seed_map = Dict("influenza" => 101, "polio" => 202, "measles" => 303, "diphtheria" => 404)
+        rng_f = MersenneTwister(seed_map[slug])
+        counts = zeros(Float64, 9, 200)
+        for k in 2:9
+            sc = 0.6 + 0.8 * rand(rng_f)
+            for t in 1:200
+                mu = if slug == "influenza"
+                    1200.0 * sc * exp(1.6 * cos(2pi * (t - 4) / 52.0))
+                elseif slug == "polio"
+                    350.0 * sc * exp(1.9 * cos(2pi * (t - 36) / 52.0))
+                elseif slug == "measles"
+                    900.0 * sc * exp(1.3 * sin(2pi * t / 104.0) + 0.6 * cos(2pi * (t - 14) / 52.0))
+                else
+                    260.0 * sc * exp(-0.004 * t + 0.45 * cos(2pi * (t - 46) / 52.0))
+                end
+                counts[k, t] = max(0.0, round(mu * exp(0.12 * randn(rng_f))))
+            end
+        end
+        counts[1, :] .= vec(sum(@view(counts[2:9, :]); dims = 1))
         locs = ["US_National"; ["State_$i" for i in 1:8]]
         lvs = [:country; fill(:province, 8)]
         pars = fill(1, 9)

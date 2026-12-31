@@ -53,10 +53,11 @@ end
 end
 
 """
-    backbone_elbo_loss(m::MultiPathogenJEPA, x_uni, y_tfeats, levels, eps_u, ps, st; cfg)
+    backbone_elbo_loss(m::MultiPathogenJEPA, x_uni, y_tfeats, levels, eps_u, ps, st;
+                       kl_beta=0.08f0, free_bits=0.10f0, sacreg_weight=0.85f0, vis_weight=0.15f0, probe_weight=0.20f0)
 
-Self-supervised variational JEPA world-model loss with free-bits KL, V-JEPA 2.1 multi-depth
-consistency, `ScaleBalancedSACReg`, and physical-state probes (`delta_log_Y`, growth rate, deficit).
+Variational JEPA world-model loss combining latent prediction, free-bits KL, V-JEPA 2.1 multi-depth
+consistency, `ScaleBalancedSACReg`, and auxiliary physical-state probes (`delta_log_Y`, growth rate, deficit).
 """
 function backbone_elbo_loss(
     m::MultiPathogenJEPA,

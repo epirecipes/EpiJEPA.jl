@@ -4,10 +4,8 @@ using CSV
 using ChainRulesCore
 using ComponentArrays
 using DataFrames
-using Dates
 using Distributions
 using JLD2
-using JSON3
 using LinearAlgebra
 using Lux
 using LuxCore
@@ -17,7 +15,6 @@ using Random
 using RecipesBase
 using SpecialFunctions
 using Statistics
-using StatsBase
 using Zygote
 
 include("types.jl")

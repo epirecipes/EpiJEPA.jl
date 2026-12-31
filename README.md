@@ -6,14 +6,14 @@
 
 ## Key Features
 
-- **100% Synthetic Zero-Shot Pretraining:** Train hierarchical autoregressive JEPA world models purely on coherent 16-node synthetic outbreak trees (`simulate_multipathogen_dataset`) across 5 orders of magnitude (`18..45,000 cases/wk`) and 3 surveillance delay regimes (settled, fast clean delay, slow outage-prone delay)—zero real labels required.
-- **Scale Equivariance Without Upper Count Clamps:** Anchor-centered relative log-delta inputs and outputs (`build_universal_features`, `ScaleEquivariantReadout`) generalize seamlessly from sparse 2-case town fade-outs to 148,000-case/week national influenza waves.
-- **Precision-Weighted Empirical-Bayes Mack Conditioning:** Strictly causal online chain-ladder completion ratios `(f01, f12, f23)` shrunk in log-space (`r = q² / (q² + 0.12)`) eliminate lag-0 batch-upload blowups while adapting instantaneously to unfamiliar reporting delays.
-- **Three Pure-Lux.jl Architectures (Exact Float32 PyTorch Parity):**
-  - `:universal` (`MultiPathogenJEPA`, our smooth-archetype LOPO champion across 15 real-world pathogens),
+- **100% Synthetic Zero-Shot Pretraining:** Train hierarchical autoregressive JEPA world models purely on coherent 16-node synthetic outbreak trees (`simulate_multipathogen_dataset`) across orders of magnitude (`18..45,000 cases/wk`) and 3 surveillance delay regimes (settled, fast clean delay, slow outage-prone delay)—zero real labels required.
+- **Anchor-Centered, Scale-Adaptive Geometry:** Relative log-delta inputs and outputs (`build_universal_features`, `ScaleEquivariantReadout`, numerical cap `expm1(15) ≈ 3.27M cases/wk`) adapt smoothly from sparse single-digit counts to >100,000-case/week national waves.
+- **Precision-Weighted Empirical-Bayes Mack Conditioning:** Strictly causal online chain-ladder completion ratios `(f01, f12, f23)` shrunk in log-space (`r = q² / (q² + 0.12)`) damp lag-0 batch-upload spikes while adapting online to unfamiliar reporting delays.
+- **Three Pure-Lux.jl Architectures:**
+  - `:universal` (`MultiPathogenJEPA`, smooth-archetype generic multi-pathogen backbone),
   - `:moe` (`RegimeMoEJEPA`, 4-expert FiLM regime-routed model with settled-dynamics tokens and optional 50%-dropout textbook pathogen prompting),
   - `ActionEpiJEPA` & `Residual-JEPA-Renewal` (`fit_action_epijepa`, `forecast_counterfactuals`, `evaluate_counterfactuals`): constant-input-free action-conditioned counterfactual world models with single-pass AdaLN-zero (`AdaLNARPredictor`) rollouts, Stein LogDet `ScaleBalancedSACReg`, paired CRN counterfactual simulation (`simulate_action_dataset`), and a 5-disruption operational stress harness (`apply_operational_disruption`).
-- **Exact Hubverse Proper Scoring & Causal Auditing:** Built-in 23-quantile `WIS`, `LogWIS`, 11-range `MCE`, Multivariate `Energy Score`, Ordinal `Trend RPS`, Presence `Brier`, strictly causal matured-target spread adaptation (`causal_matured_adapt`), and bit-for-bit Future-Data Perturbation Auditing (`audit_causal_invariance`).
+- **Proper Scoring & Causal Auditing:** Built-in 23-quantile `WIS`, `LogWIS`, 11-range `MCE`, Multivariate `Energy Score`, Ordinal `Trend RPS`, Presence `Brier`, strictly causal matured-target spread adaptation (`causal_matured_adapt`), and non-tautological causal invariance auditing (`audit_causal_invariance`) over both causal attention masks and delayed vintage panels.
 - **Standard Julia Plotting Recipes:** Plot probabilistic 50%/95% trajectory fans directly with `Plots.jl` via `RecipesBase.jl`.
 
 ## Installation
@@ -43,10 +43,10 @@ fc = forecast(model, tri; n_samples = 100, seed = 42)
 # 4. Score against ground truth & strictly causal baselines
 fc_pers = persistence_baseline(tri; n_samples = 100)
 truth = series[:, 16:24]'  # horizons h = -5..+3
-summary = evaluate_forecasts(fc, truth; eval_horizons = 0:3, baseline = fc_pers)
-@show summary.wis summary.rel_wis summary.cov95 summary.energy_score
+scores = evaluate_forecasts(fc, truth; eval_horizons = 0:3, baseline = fc_pers)
+@show scores.wis scores.rel_wis scores.cov95 scores.energy_score
 
-# 5. Verify bit-for-bit causal invariance (zero future leakage)
+# 5. Verify causal temporal-encoder prefix invariance (zero future leakage)
 @assert audit_causal_invariance(model, series, 21) == 0.0
 
 # 6. Plot probabilistic fan via RecipesBase

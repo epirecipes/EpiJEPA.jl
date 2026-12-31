@@ -345,8 +345,17 @@ function LuxCore.initialparameters(rng::AbstractRNG, r::ScaleEquivariantActionRe
         scale_now_head = LuxCore.initialparameters(rng, r.scale_now_head),
         scale_fc_head = LuxCore.initialparameters(rng, r.scale_fc_head),
         rho_logit = Float32[0.75, 0.55, 0.40],
-        now_df_raw = Float32[0.9, 1.1, 1.3],
         h_spread_log = zeros(Float32, N_HORIZONS, 3),
+    )
+end
+
+function LuxCore.initialstates(rng::AbstractRNG, r::ScaleEquivariantActionReadout)
+    return (
+        net = LuxCore.initialstates(rng, r.net),
+        mean_head = LuxCore.initialstates(rng, r.mean_head),
+        scale_now_head = LuxCore.initialstates(rng, r.scale_now_head),
+        scale_fc_head = LuxCore.initialstates(rng, r.scale_fc_head),
+        now_df_raw = Float32[0.9, 1.1, 1.3],
     )
 end
 
@@ -394,8 +403,9 @@ function forward_action_readout(
     act_now5 = ChainRulesCore.ignore_derivatives(() -> zeros(Float32, ACT_DIM + 1, 5, J, N))
     act_all = repeat(reshape(cat(act_now5, act_fc5; dims = 2), ACT_DIM + 1, H, 1, J, N), 1, 1, M, 1, 1)
 
-    if r.residual_mode && !isnothing(base_renewal_log)
-        base_d = clamp.(base_renewal_log .- reshape(log_anchor, 1, 1, N), -5.5f0, 5.5f0)  # (9, J, N)
+    if r.residual_mode
+        ren_log_use = isnothing(base_renewal_log) ? ChainRulesCore.ignore_derivatives(() -> compute_misspecified_renewal_base(c_mack_now, act_plans)) : base_renewal_log
+        base_d = clamp.(ren_log_use .- reshape(log_anchor, 1, 1, N), -5.5f0, 5.5f0)  # (9, J, N)
         base_dm = repeat(reshape(base_d, H, 1, J, N), 1, M, 1, 1)
         ren_feat = reshape(base_dm, 1, H, M, J, N)
         feat = cat(h_paths, z_last, z_mean, z_vol, anc_sc_all, log_obs_all, log_mack_all, lag_all, is_del_all, is_now_all, h_norm_all, lv_5, act_all, ren_feat; dims = 1)
@@ -431,7 +441,7 @@ function forward_action_readout(
     sig_fc = (NNlib.softplus.(sf_s[6:9, :, :, :]) .* 0.28f0 .+ 0.012f0) .* h_mult[6:9, :, :, :]
     sigma_obs = cat(sig_now, sig_fc; dims = 1)  # (9, M, J, N)
 
-    st_new = (net = st_net, mean_head = st_mh, scale_now_head = st_sn, scale_fc_head = st_sf)
+    st_new = (net = st_net, mean_head = st_mh, scale_now_head = st_sn, scale_fc_head = st_sf, now_df_raw = st.now_df_raw)
     return delta_mu, sigma_obs, st_new
 end
 
@@ -617,8 +627,28 @@ function fit_action_epijepa(sim::ActionSyntheticDataset; config::ActionConfig = 
 
     n_trees = size(sim.x_uni, 4)
     K = size(sim.x_uni, 3)
-    J = size(sim.act_plans, 3)
+    J_orig = size(sim.act_plans, 3)
     bs_t = min(config.tree_batch_size, n_trees)
+
+    # True single-arm observational ablation (H7): select ONE fixed factual arm per tree ONCE,
+    # consistently across all epochs, all K locations of each tree, and both Stage 1 and Stage 2!
+    if !paired_wi
+        act_plans_tr = Array{Float32,5}(undef, ACT_DIM, 4, 1, K, n_trees)
+        y_tfeats_tr = Array{Float32,5}(undef, 4, N_HORIZONS, 1, K, n_trees)
+        y_branches_tr = Array{Float32,4}(undef, N_HORIZONS, 1, K, n_trees)
+        for ti in 1:n_trees
+            jp = rand(rng, 1:J_orig)
+            act_plans_tr[:, :, 1, :, ti] .= @view sim.act_plans[:, :, jp, :, ti]
+            y_tfeats_tr[:, :, 1, :, ti] .= @view sim.y_tfeats[:, :, jp, :, ti]
+            y_branches_tr[:, 1, :, ti] .= @view sim.y_branches[:, jp, :, ti]
+        end
+        J = 1
+    else
+        act_plans_tr = sim.act_plans
+        y_tfeats_tr = sim.y_tfeats
+        y_branches_tr = sim.y_branches
+        J = J_orig
+    end
 
     hist_bb = Float64[]
     hist_ro = Float64[]
@@ -646,19 +676,8 @@ function fit_action_epijepa(sim::ActionSyntheticDataset; config::ActionConfig = 
                 ahb = sim.act_hist[:, :, :, b_idxs]
                 lvb = vec(sim.levels[:, b_idxs])
                 eps_u = randn(rng, Float32, config.d_latent_u, K * bs_t)
-
-                if paired_wi
-                    apb = sim.act_plans[:, :, :, :, b_idxs]
-                    ytb = sim.y_tfeats[:, :, :, :, b_idxs]
-                else
-                    apb = Array{Float32,5}(undef, ACT_DIM, 4, 1, K, bs_t)
-                    ytb = Array{Float32,5}(undef, 4, N_HORIZONS, 1, K, bs_t)
-                    for bi in 1:bs_t
-                        jp = rand(rng, 1:J)
-                        apb[:, :, 1, :, bi] .= @view sim.act_plans[:, :, jp, :, b_idxs[bi]]
-                        ytb[:, :, 1, :, bi] .= @view sim.y_tfeats[:, :, jp, :, b_idxs[bi]]
-                    end
-                end
+                apb = act_plans_tr[:, :, :, :, b_idxs]
+                ytb = y_tfeats_tr[:, :, :, :, b_idxs]
 
                 (loss_v, st_bb), back = Zygote.pullback(ps_bb) do p
                     action_elbo_loss(
@@ -692,7 +711,7 @@ function fit_action_epijepa(sim::ActionSyntheticDataset; config::ActionConfig = 
         rsl = ((s_idx - 1) * K + 1):(e_idx * K)
         zc, zb, mup, lvp, _, _ = encode_and_prior(
             backbone, sim.x_uni[:, :, :, s_idx:e_idx], sim.act_hist[:, :, :, s_idx:e_idx],
-            sim.act_plans[:, :, :, :, s_idx:e_idx], ps_bb, st_bb_eval,
+            act_plans_tr[:, :, :, :, s_idx:e_idx], ps_bb, st_bb_eval,
         )
         ZC_all[:, :, rsl] .= zc
         ZB_all[:, :, :, rsl] .= zb
@@ -701,31 +720,15 @@ function fit_action_epijepa(sim::ActionSyntheticDataset; config::ActionConfig = 
     end
 
     Xf = reshape(sim.x_uni, N_UNI_FEATS, CTX_LEN, N_tot)
-    Apf = reshape(sim.act_plans, ACT_DIM, 4, J, N_tot)
-    Ybf = reshape(sim.y_branches, N_HORIZONS, J, N_tot)
+    Apf = reshape(act_plans_tr, ACT_DIM, 4, J, N_tot)
+    Ybf = reshape(y_branches_tr, N_HORIZONS, J, N_tot)
     Cf = reshape(sim.c_obs_now, 5, N_tot)
     Mf = reshape(sim.c_mack_now, 5, N_tot)
     Lf = reshape(sim.lag_now_norm, 5, N_tot)
     Af = vec(sim.log_anchor)
     IsDf = vec(sim.is_delayed)
     Renf = res_mode ? compute_misspecified_renewal_base(Mf, Apf) : nothing
-
-    if !paired_wi
-        # Single-arm Stage 2 readout ablation
-        ZB_1 = Array{Float32,4}(undef, config.d_model, N_HORIZONS, 1, N_tot)
-        Apf_1 = Array{Float32,4}(undef, ACT_DIM, 4, 1, N_tot)
-        Ybf_1 = Array{Float32,3}(undef, N_HORIZONS, 1, N_tot)
-        for n in 1:N_tot
-            jp = rand(rng, 1:J)
-            ZB_1[:, :, 1, n] .= @view ZB_all[:, :, jp, n]
-            Apf_1[:, :, 1, n] .= @view Apf[:, :, jp, n]
-            Ybf_1[:, 1, n] .= @view Ybf[:, jp, n]
-        end
-        ZB_all, Apf, Ybf = ZB_1, Apf_1, Ybf_1
-        J_s2 = 1
-    else
-        J_s2 = J
-    end
+    J_s2 = J
 
     # ---------------- Stage 2: Calibrated Probabilistic Counterfactual Readout ----------------
     bs_h = min(config.head_batch_size, N_tot)
@@ -760,12 +763,12 @@ function fit_action_epijepa(sim::ActionSyntheticDataset; config::ActionConfig = 
             lv_oh = xb[18:20, end, :]
 
             eps_h = randn(rng, Float32, config.d_latent_u, half_m, bs_h)
-            u_paths = reshape(mup, config.d_latent_u, 1, bs_h) .+ reshape(exp.(0.5f0 .* lvp), config.d_latent_u, 1, bs_h) .* cat(eps_h, -eps_h; dims = 2)
+            u_paths = reshape(mup, config.d_latent_u, 1, bs_h) .+ reshape(exp.(0.5f0 .* lvp), config.d_latent_u, 1, bs_h) .* _interleave_antithetic(eps_h)
             h_paths, _ = modulate_latents_paths(backbone, zb, u_paths, ps_bb, st_bb_eval)
 
             zh_obs = randn(rng, Float32, N_HORIZONS, half_m, bs_h)
-            z_raw = cat(zh_obs, -zh_obs; dims = 2)
-            t_scale_now = _sample_t_scale_now(rng, get_now_df(ps_ro, lv_oh), half_m)
+            z_raw = _interleave_antithetic(zh_obs)
+            t_scale_now = _sample_t_scale_now(rng, get_now_df(st_ro, lv_oh), half_m)
 
             (loss_v, st_ro), back = Zygote.pullback(ps_ro) do p
                 dmu, sig, st_r = forward_action_readout(
@@ -810,18 +813,32 @@ simultaneously from a single shared context pass.
 function forecast_counterfactuals(
     model::ActionJEPAModel,
     tri::SurveillanceTriangle,
-    act_plans::Array{Float32,4};
-    act_hist::Union{Nothing,Array{Float32,3}} = nothing,
-    plan_names::Union{Nothing,Vector{Symbol}} = nothing,
+    act_plans::AbstractArray{<:Real,4};
+    act_hist::Union{Nothing,AbstractArray{<:Real,3}} = nothing,
+    plan_names::Union{Nothing,AbstractVector{Symbol}} = nothing,
     n_samples::Int = 64,
     seed::Int = 42,
 )
+    n_samples >= 1 || throw(ArgumentError("n_samples must be >= 1 (got $n_samples)"))
     feats = build_universal_features(tri)
     K = size(feats.x_uni, 3)
-    ah = isnothing(act_hist) ? zeros(Float32, ACT_DIM, CTX_LEN, K) : act_hist
+    ap_f32 = Array{Float32,4}(Float32.(act_plans))
+    size(ap_f32, 1) == ACT_DIM || throw(ArgumentError("act_plans dim 1 must equal ACT_DIM ($ACT_DIM), got $(size(ap_f32, 1))"))
+    size(ap_f32, 2) == 4 || throw(ArgumentError("act_plans dim 2 must equal 4 forecast weeks, got $(size(ap_f32, 2))"))
+    size(ap_f32, 4) == K || throw(ArgumentError("act_plans dim 4 ($(size(ap_f32, 4))) must equal K ($K)"))
+    if !isnothing(plan_names)
+        length(plan_names) == size(ap_f32, 3) || throw(ArgumentError("plan_names length $(length(plan_names)) != J ($(size(ap_f32, 3)))"))
+    end
+    ah = if isnothing(act_hist)
+        zeros(Float32, ACT_DIM, CTX_LEN, K)
+    else
+        ah_f32 = Array{Float32,3}(Float32.(act_hist))
+        size(ah_f32) == (ACT_DIM, CTX_LEN, K) || throw(ArgumentError("act_hist must have shape ($ACT_DIM, $CTX_LEN, $K), got $(size(ah_f32))"))
+        ah_f32
+    end
     return _forecast_counterfactuals_from_feats(
-        model, feats, ah, act_plans, tri.locations;
-        plan_names = plan_names, n_samples = n_samples, seed = seed,
+        model, feats, ah, ap_f32, tri.locations;
+        plan_names = isnothing(plan_names) ? nothing : Symbol.(plan_names), n_samples = n_samples, seed = seed,
     )
 end
 
@@ -835,11 +852,11 @@ function _forecast_counterfactuals_from_feats(
     n_samples::Int = 64,
     seed::Int = 42,
 )
+    n_samples >= 1 || throw(ArgumentError("n_samples must be >= 1 (got $n_samples)"))
     rng = MersenneTwister(seed)
     K = size(feats.x_uni, 3)
     J = size(act_plans, 3)
-    half = max(2, div(n_samples, 2))
-    M = 2 * half
+    half = max(1, cld(n_samples, 2))
     pnames = isnothing(plan_names) ? Symbol[Symbol("plan_$j") for j in 1:J] : plan_names
 
     x4 = reshape(feats.x_uni, N_UNI_FEATS, CTX_LEN, K, 1)
@@ -851,7 +868,7 @@ function _forecast_counterfactuals_from_feats(
     )
     eps_h = randn(rng, Float32, model.config.d_latent_u, half, K)
     u_paths = reshape(mu_p, model.config.d_latent_u, 1, K) .+
-              reshape(exp.(0.5f0 .* logvar_p), model.config.d_latent_u, 1, K) .* cat(eps_h, -eps_h; dims = 2)
+              reshape(exp.(0.5f0 .* logvar_p), model.config.d_latent_u, 1, K) .* _interleave_antithetic(eps_h)
     h_paths, _ = modulate_latents_paths(model.backbone, z_base, u_paths, model.ps_backbone, model.st_backbone)
 
     ren_log = model.readout.residual_mode ? compute_misspecified_renewal_base(feats.c_mack_now, act_plans) : nothing
@@ -864,15 +881,15 @@ function _forecast_counterfactuals_from_feats(
 
     lv_oh = feats.x_uni[18:20, end, :]
     rho_vec = vec(transpose(get_rho(model.ps_readout)) * lv_oh)
-    dfs_vec = get_now_df(model.ps_readout, lv_oh)
+    dfs_vec = get_now_df(model.st_readout, lv_oh)
     zh = randn(rng, Float32, N_HORIZONS, half, K)
     ts = _sample_t_scale_now(rng, dfs_vec, half)
-    eps_corr = _correlated_ar1_eps(cat(zh, -zh; dims = 2), rho_vec, ts)  # (9, M, K)
+    eps_corr = _correlated_ar1_eps(_interleave_antithetic(zh), rho_vec, ts)  # (9, 2*half, K)
 
-    log_s = clamp.(reshape(feats.log_anchor, 1, 1, 1, K) .+ dmu .+ sig .* reshape(eps_corr, N_HORIZONS, M, 1, K), 0.0f0, 15.0f0)
-    raw_cnt = expm1.(Float64.(log_s))  # (9, M, J, K)
+    log_s = clamp.(reshape(feats.log_anchor, 1, 1, 1, K) .+ dmu .+ sig .* reshape(eps_corr, N_HORIZONS, 2 * half, 1, K), 0.0f0, 15.0f0)
+    raw_cnt = expm1.(Float64.(log_s[:, 1:n_samples, :, :]))  # (9, n_samples, J, K)
 
-    samples = zeros(Float64, M, N_HORIZONS, J, K)
+    samples = zeros(Float64, n_samples, N_HORIZONS, J, K)
     for k in 1:K, j in 1:J, h in 1:N_HORIZONS
         if h <= 5 && feats.is_delayed[k] < 0.5f0
             samples[:, h, j, k] .= Float64(feats.c_obs_now[h, k])
@@ -902,6 +919,10 @@ function evaluate_counterfactuals(
     n_samples::Int = 64,
     seed::Int = 5000,
 )
+    n_samples >= 1 || throw(ArgumentError("n_samples must be >= 1 (got $n_samples)"))
+    if disruption !== :clean && !haskey(sim.disruptions, disruption)
+        throw(ArgumentError("Disruption :$disruption not present in dataset (available: $(collect(keys(sim.disruptions))))"))
+    end
     src = disruption === :clean ? sim : sim.disruptions[disruption]
     n_t = size(sim.x_uni, 4)
     K = size(sim.x_uni, 3)

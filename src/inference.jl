@@ -6,10 +6,12 @@ adaptation, future-data perturbation auditing, and strictly causal epidemiologic
              n_samples::Int=100, prompt_regime=nothing, seed::Int=42) -> TrajectoryForecast
 
 Generate `n_samples` joint, temporally coherent multi-horizon trajectories (`h = -5..+3`) alongside
-amortized weekly `R_t` 23-quantiles and frozen context embeddings for every location in `tri`.
+amortized 1-step fixed-kernel renewal-ratio 23-quantiles and frozen context embeddings for every
+location in `tri`.
 
-Completely scale-equivariant (no upper count ceiling); works identically for settled series,
-real-time delayed reporting triangles, single locations (`K = 1`), and multi-tier hierarchies.
+Uses anchor-centered, scale-adaptive relative log-deltas (numerical cap `expm1(15) ≈ 3.27M/wk`);
+works for settled series, real-time delayed reporting triangles, single locations (`K = 1`), and
+multi-tier hierarchies.
 """
 function forecast(
     model::JEPAModel,
@@ -18,11 +20,12 @@ function forecast(
     prompt_regime::Union{Nothing,Int,Symbol} = nothing,
     seed::Int = 42,
 )
+    n_samples >= 1 || throw(ArgumentError("n_samples must be >= 1 (got $n_samples)"))
     rng = MersenneTwister(seed)
     feats = build_universal_features(tri)
     K = size(feats.x_uni, 3)
-    half = max(2, div(n_samples, 2))
-    M = 2 * half
+    half = max(1, cld(n_samples, 2))
+    M_gen = 2 * half
 
     x4 = reshape(feats.x_uni, N_UNI_FEATS, CTX_LEN, K, 1)
     use_moe = model.config.architecture === :moe
@@ -41,7 +44,7 @@ function forecast(
     end
 
     eps_h = randn(rng, Float32, model.config.d_latent_u, half, K)
-    eps_u = cat(eps_h, -eps_h; dims = 2)
+    eps_u = _interleave_antithetic(eps_h)
     u_paths = reshape(mu_p, model.config.d_latent_u, 1, K) .+
               reshape(exp.(0.5f0 .* logvar_p), model.config.d_latent_u, 1, K) .* eps_u
     h_paths, _ = modulate_latents_paths(model.backbone, z_base, u_paths, model.ps_backbone, model.st_backbone)
@@ -57,18 +60,18 @@ function forecast(
 
     lv_oh = feats.x_uni[18:20, end, :]
     rho_vec = vec(transpose(get_rho(model.ps_readout)) * lv_oh)
-    dfs_vec = get_now_df(model.ps_readout, lv_oh)
+    dfs_vec = get_now_df(model.st_readout, lv_oh)
     zh = randn(rng, Float32, N_HORIZONS, half, K)
-    z_raw = cat(zh, -zh; dims = 2)
+    z_raw = _interleave_antithetic(zh)
     t_scale_now = _sample_t_scale_now(rng, dfs_vec, half)
     eps_corr = _correlated_ar1_eps(z_raw, rho_vec, t_scale_now)
 
-    # Strictly scale-equivariant reconstruction: NO 9.2/9.5 absolute ceiling!
+    # Anchor-centered reconstruction (numerical cap expm1(15) ≈ 3.27M/wk)
     log_s = clamp.(reshape(feats.log_anchor, 1, 1, K) .+ dmu .+ sig .* eps_corr, 0.0f0, 15.0f0)
-    raw_cnt = expm1.(Float64.(log_s))  # (9, M, K)
+    raw_cnt = expm1.(Float64.(log_s[:, 1:n_samples, :]))  # (9, n_samples, K)
     p_pos = Float64.(NNlib.sigmoid.(lpos))
 
-    samples = zeros(Float64, M, N_HORIZONS, K)
+    samples = zeros(Float64, n_samples, N_HORIZONS, K)
     for k in 1:K, h in 1:N_HORIZONS
         if h <= 5 && feats.is_delayed[k] < 0.5f0
             samples[:, h, k] .= Float64(feats.c_obs_now[h, k])
@@ -79,8 +82,8 @@ function forecast(
         if obs_fl >= 0.9
             samples[:, h, k] .= max.(col, obs_fl)
         else
-            pp = clamp(p_pos[h, k], P_FLOOR, 1.0 - P_FLOOR)
-            n_zero = round(Int, (1.0 - pp) * M)
+            pp = p_pos[h, k]
+            n_zero = pp < (1.0 - P_FLOOR) ? round(Int, (1.0 - max(pp, P_FLOOR)) * n_samples) : 0
             if n_zero > 0
                 ord = sortperm(col)
                 col_c = copy(col)
@@ -104,15 +107,24 @@ end
     pool_forecasts(forecasts::Vector{TrajectoryForecast}) -> TrajectoryForecast
 
 Zero-parameter stratified linear trajectory pool combining complete multi-horizon paths across
-multiple [`TrajectoryForecast`](@ref) objects while preserving temporal cross-horizon correlation.
+multiple [`TrajectoryForecast`](@ref) objects while preserving adjacent antithetic pairs and
+temporal cross-horizon correlation. Validates matching `locations` and `horizons`, and averages
+`rt_quantiles` only across members that actually supply them (ignoring `nothing` baselines).
 """
 function pool_forecasts(forecasts::Vector{TrajectoryForecast})
     isempty(forecasts) && throw(ArgumentError("forecasts cannot be empty"))
     ref = forecasts[1]
-    M_each = div(size(ref.samples, 1), length(forecasts))
+    for (i, f) in enumerate(forecasts)
+        f.locations == ref.locations || throw(ArgumentError("Forecast $i locations mismatch reference"))
+        f.horizons == ref.horizons || throw(ArgumentError("Forecast $i horizons mismatch reference"))
+    end
+    min_M = minimum(f -> size(f.samples, 1), forecasts)
+    raw_each = div(min_M, length(forecasts))
+    M_each = raw_each >= 2 ? 2 * div(raw_each, 2) : max(1, raw_each)
     chunks = [f.samples[1:M_each, :, :] for f in forecasts]
     samp = cat(chunks...; dims = 1)
-    rt_avg = mean([f.rt_quantiles for f in forecasts])
+    valid_rt = [f.rt_quantiles for f in forecasts if !isnothing(f.rt_quantiles)]
+    rt_avg = isempty(valid_rt) ? nothing : mean(valid_rt)
     same_emb = all(f -> size(f.embeddings) == size(ref.embeddings), forecasts)
     emb_avg = same_emb ? mean([f.embeddings for f in forecasts]) : copy(ref.embeddings)
     return TrajectoryForecast(
@@ -163,9 +175,17 @@ end
 """
     audit_causal_invariance(model::JEPAModel, full_series::AbstractMatrix{<:Real}, origin_t::Int;
                             seed::Int=999, perturb::Float64=9999.0) -> Float64
+    audit_causal_invariance(model::JEPAModel, v_by_lag::Array{Float64,3}, origin_t::Int;
+                            locations, levels, parent_idxs, root_idx=1, week_of_year=nothing,
+                            seed::Int=999, perturb::Float64=9999.0) -> Float64
 
-Automated bit-for-bit Future-Data Perturbation Audit: scrambles all observations strictly after
-`origin_t - 1` by `+perturb` and verifies `max|forecast(orig) - forecast(perturbed)| == 0.0`.
+Non-tautological Future-Data Perturbation Audit:
+- For a settled count matrix `full_series`, perturbs the final context week (`t = origin_t - 1`)
+  and verifies that all strictly earlier causal temporal-encoder representations (`pos = 1..15`)
+  are bit-for-bit invariant (`max|diff| == 0.0`), verifying the causal attention mask is unbroken.
+- For a 5-lag delayed reporting panel `v_by_lag` `(5, K, T)`, perturbs every future event week
+  (`w >= origin_t`) **and** every unavailable future vintage `(lag, w)` with `w + lag > origin_t`
+  *before* calling [`make_delayed_triangle`](@ref), then verifies `max|forecast(orig) - forecast(perturbed)| == 0.0`.
 """
 function audit_causal_invariance(
     model::JEPAModel,
@@ -175,24 +195,64 @@ function audit_causal_invariance(
     perturb::Float64 = 9999.0,
 )
     origin_t > CTX_LEN || throw(ArgumentError("origin_t must exceed CTX_LEN ($CTX_LEN)"))
-    s1 = Float64.(full_series)
+    s1 = Float64.(full_series[:, 1:(origin_t - 1)])
     s2 = copy(s1)
-    s2[:, origin_t:end] .+= perturb
+    s2[:, end] .+= perturb
 
-    tri1 = SurveillanceTriangle(s1[:, 1:(origin_t - 1)])
-    tri2 = SurveillanceTriangle(s2[:, 1:(origin_t - 1)])
+    f1 = build_universal_features(SurveillanceTriangle(s1))
+    f2 = build_universal_features(SurveillanceTriangle(s2))
+    # Build identical context through pos 1..15 with perturbed pos 16 directly in feature space
+    # to isolate temporal causal-mask invariance from global anchor shifts
+    x1 = copy(f1.x_uni)
+    x2 = copy(f1.x_uni)
+    x2[:, end, :] .= f2.x_uni[:, end, :]
+
+    te = model.backbone.temporal_enc
+    ps_te = model.ps_backbone.temporal_enc
+    st_te = model.st_backbone.temporal_enc
+    (zd1, zm1), _ = te(x1, ps_te, st_te)
+    (zd2, zm2), _ = te(x2, ps_te, st_te)
+    d_deep = maximum(abs.(zd1[:, 1:(CTX_LEN - 1), :] .- zd2[:, 1:(CTX_LEN - 1), :]))
+    d_mid = maximum(abs.(zm1[:, 1:(CTX_LEN - 1), :] .- zm2[:, 1:(CTX_LEN - 1), :]))
+    return Float64(max(d_deep, d_mid))
+end
+
+function audit_causal_invariance(
+    model::JEPAModel,
+    v_by_lag::Array{Float64,3},
+    origin_t::Int;
+    locations::AbstractVector{<:AbstractString},
+    levels::AbstractVector{Symbol},
+    parent_idxs::AbstractVector{Int},
+    root_idx::Int = 1,
+    week_of_year::Union{Nothing,AbstractVector{<:Real}} = nothing,
+    seed::Int = 999,
+    perturb::Float64 = 9999.0,
+)
+    origin_t > CTX_LEN || throw(ArgumentError("origin_t must exceed CTX_LEN ($CTX_LEN)"))
+    v1 = copy(v_by_lag)
+    v2 = copy(v_by_lag)
+    T_panel = size(v2, 3)
+    # Perturb all future event weeks AND all unavailable future vintages (w + lag > origin_t)
+    for w in 1:T_panel, lag in 1:5
+        if w >= origin_t || (w + lag > origin_t)
+            v2[lag, :, w] .+= perturb
+        end
+    end
+    tri1 = make_delayed_triangle(v1, origin_t; locations = locations, levels = levels, parent_idxs = parent_idxs, root_idx = root_idx, week_of_year = week_of_year)
+    tri2 = make_delayed_triangle(v2, origin_t; locations = locations, levels = levels, parent_idxs = parent_idxs, root_idx = root_idx, week_of_year = week_of_year)
     fc1 = forecast(model, tri1; n_samples = 64, seed = seed)
     fc2 = forecast(model, tri2; n_samples = 64, seed = seed)
     return maximum(abs.(fc1.samples .- fc2.samples))
 end
 
 # ==============================================================================
-# Strictly Causal Epidemiological Baselines (Hub Persistence, Mack-RW, Renewal-AR1)
+# Strictly Causal Epidemiological Baselines (Persistence, Mack-RW, Renewal-AR1)
 # ==============================================================================
 """
     persistence_baseline(tri::SurveillanceTriangle; n_samples::Int=100, seed::Int=42) -> TrajectoryForecast
 
-Official CDC / InsightNet Hub-style empirical symmetric-difference random walk baseline.
+Empirical symmetric-difference random walk baseline (Hub-style flat persistence benchmark).
 """
 function persistence_baseline(tri::SurveillanceTriangle; n_samples::Int = 100, seed::Int = 42)
     rng = MersenneTwister(seed)
@@ -223,7 +283,7 @@ function persistence_baseline(tri::SurveillanceTriangle; n_samples::Int = 100, s
     end
     return TrajectoryForecast(
         copy(tri.locations), copy(HORIZONS), samples,
-        ones(Float64, 23, K), zeros(Float32, 1, K), nothing, anc, obs_now,
+        nothing, zeros(Float32, 1, K), nothing, anc, obs_now,
     )
 end
 
@@ -287,10 +347,10 @@ function causal_mack_renewal(
         samp_ren[:, 4, k] .= y_m2
         samp_ren[:, 5, k] .= y_m1
 
-        # Mack-RW forward
+        # Mack-RW forward (matching JEPA numerical cap 15.0)
         log_cur = log1p.(y_m1)
         for j in 6:9
-            log_cur = clamp.(log_cur .+ sig_rw .* randn(rng, n_samples), 0.0, 12.0)
+            log_cur = clamp.(log_cur .+ sig_rw .* randn(rng, n_samples), 0.0, 15.0)
             samp_rw[:, j, k] .= max.(0.0, expm1.(log_cur))
         end
 
@@ -328,7 +388,7 @@ function causal_mack_renewal(
         end
     end
 
-    fc_rw = TrajectoryForecast(copy(tri.locations), copy(HORIZONS), samp_rw, ones(Float64, 23, K), zeros(Float32, 1, K), nothing, anc, obs_now)
-    fc_ren = TrajectoryForecast(copy(tri.locations), copy(HORIZONS), samp_ren, ones(Float64, 23, K), zeros(Float32, 1, K), nothing, anc, obs_now)
+    fc_rw = TrajectoryForecast(copy(tri.locations), copy(HORIZONS), samp_rw, nothing, zeros(Float32, 1, K), nothing, anc, obs_now)
+    fc_ren = TrajectoryForecast(copy(tri.locations), copy(HORIZONS), samp_ren, nothing, zeros(Float32, 1, K), nothing, anc, obs_now)
     return (mack_rw = fc_rw, renewal_ar1 = fc_ren)
 end

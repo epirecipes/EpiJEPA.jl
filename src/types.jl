@@ -58,6 +58,37 @@ struct SurveillanceTriangle
     parent_idxs::Vector{Int}
     root_idx::Int
     week_of_year::Union{Nothing,Vector{Float64}}
+    function SurveillanceTriangle(
+        c_releases::Array{Float64,3},
+        has_rel::Matrix{Float32},
+        lag_days::Vector{Float64},
+        locations::Vector{String},
+        levels::Vector{Symbol},
+        parent_idxs::Vector{Int},
+        root_idx::Int,
+        week_of_year::Union{Nothing,Vector{Float64}},
+    )
+        K, R, T = size(c_releases)
+        K >= 1 || throw(ArgumentError("c_releases must have at least 1 location (got $K)"))
+        R == 4 || throw(ArgumentError("c_releases must have 4 release rows (got $R)"))
+        T == CTX_LEN || throw(ArgumentError("c_releases must have $CTX_LEN context weeks (got $T)"))
+        size(has_rel) == (4, CTX_LEN) || throw(ArgumentError("has_rel must have shape (4, $CTX_LEN), got $(size(has_rel))"))
+        length(lag_days) == CTX_LEN || throw(ArgumentError("lag_days must have length $CTX_LEN (got $(length(lag_days)))"))
+        length(locations) == K || throw(ArgumentError("locations length $(length(locations)) != K ($K)"))
+        length(levels) == K || throw(ArgumentError("levels length $(length(levels)) != K ($K)"))
+        length(parent_idxs) == K || throw(ArgumentError("parent_idxs length $(length(parent_idxs)) != K ($K)"))
+        1 <= root_idx <= K || throw(ArgumentError("root_idx ($root_idx) out of range 1:$K"))
+        all(l -> l in (:country, :province, :local), levels) || throw(ArgumentError("levels entries must be :country, :province, or :local"))
+        all(p -> 1 <= p <= K, parent_idxs) || throw(ArgumentError("parent_idxs entries must be in 1:$K"))
+        all(isfinite, c_releases) || throw(ArgumentError("c_releases contains NaN or Inf"))
+        all(x -> x >= 0.0, c_releases) || throw(ArgumentError("c_releases contains negative counts"))
+        all(isfinite, lag_days) || throw(ArgumentError("lag_days contains NaN or Inf"))
+        if !isnothing(week_of_year)
+            length(week_of_year) == CTX_LEN || throw(ArgumentError("week_of_year must have length $CTX_LEN (got $(length(week_of_year)))"))
+            all(isfinite, week_of_year) || throw(ArgumentError("week_of_year contains NaN or Inf"))
+        end
+        return new(c_releases, has_rel, lag_days, locations, levels, parent_idxs, root_idx, week_of_year)
+    end
 end
 
 """
@@ -68,11 +99,11 @@ with `T >= CTX_LEN`, automatically taking the trailing `CTX_LEN = 16` weeks.
 """
 function SurveillanceTriangle(
     series::AbstractMatrix{<:Real};
-    locations::Vector{String} = ["loc_$i" for i in 1:size(series, 1)],
-    levels::Vector{Symbol} = [i == 1 ? :country : :local for i in 1:size(series, 1)],
-    parent_idxs::Vector{Int} = fill(1, size(series, 1)),
+    locations::AbstractVector{<:AbstractString} = ["loc_$i" for i in 1:size(series, 1)],
+    levels::AbstractVector{Symbol} = [i == 1 ? :country : :local for i in 1:size(series, 1)],
+    parent_idxs::AbstractVector{Int} = fill(1, size(series, 1)),
     root_idx::Int = 1,
-    week_of_year::Union{Nothing,Vector{Float64}} = nothing,
+    week_of_year::Union{Nothing,AbstractVector{<:Real}} = nothing,
 )
     K, T = size(series)
     T >= CTX_LEN || throw(ArgumentError("series must have at least $CTX_LEN weeks (got $T)"))
@@ -85,9 +116,17 @@ function SurveillanceTriangle(
             c_rel[:, k, t] .= sub[:, t]
         end
     end
-    woy = isnothing(week_of_year) ? nothing : Float64.(week_of_year[(end - CTX_LEN + 1):end])
+    woy = if isnothing(week_of_year)
+        nothing
+    elseif length(week_of_year) == CTX_LEN
+        Float64.(week_of_year)
+    elseif length(week_of_year) >= T
+        Float64.(week_of_year[(T - CTX_LEN + 1):T])
+    else
+        throw(ArgumentError("week_of_year must have length $CTX_LEN or >= $T (got $(length(week_of_year)))"))
+    end
     return SurveillanceTriangle(
-        c_rel, has_rel, fill(28.0, CTX_LEN), locations, levels, parent_idxs, root_idx, woy
+        c_rel, has_rel, fill(28.0, CTX_LEN), String.(locations), Symbol.(levels), Int.(parent_idxs), root_idx, woy
     )
 end
 
@@ -184,7 +223,7 @@ Joint probabilistic multi-horizon nowcast and forecast output returned by [`fore
 - `locations::Vector{String}`: location names (`K`).
 - `horizons::Vector{Int}`: target horizons `[-5, -4, -3, -2, -1, 0, 1, 2, 3]`.
 - `samples::Array{Float64,3}`: `(M, H, K)` coherent sampled weekly count trajectories.
-- `rt_quantiles::Matrix{Float64}`: `(23, K)` amortized weekly `R_t` 23-quantile estimates.
+- `rt_quantiles::Union{Nothing, Matrix{Float64}}`: `(23, K)` amortized 1-step fixed-kernel renewal-ratio 23-quantiles (or `nothing` for baselines that do not estimate renewal ratios).
 - `embeddings::Matrix{Float32}`: `(D, K)` frozen JEPA context latent embeddings.
 - `router_probs::Union{Nothing, Matrix{Float32}}`: `(4, K)` MoE regime probabilities (or `nothing`).
 - `log_anchor::Vector{Float32}`: `(K,)` adaptive log1p anchor per location.
@@ -194,7 +233,7 @@ struct TrajectoryForecast
     locations::Vector{String}
     horizons::Vector{Int}
     samples::Array{Float64,3}
-    rt_quantiles::Matrix{Float64}
+    rt_quantiles::Union{Nothing,Matrix{Float64}}
     embeddings::Matrix{Float32}
     router_probs::Union{Nothing,Matrix{Float32}}
     log_anchor::Vector{Float32}

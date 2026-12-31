@@ -30,19 +30,28 @@ using EpiJEPA
         @test feats.log_anchor[1] > 10.5f0
         @test abs(feats.log_anchor[1] - (0.75 * log1p(series[1, end]) + 0.25 * log1p(series[1, end - 1]))) < 1e-4
 
-        # Delayed reporting triangle
+        # Delayed reporting triangle + week_of_year alignment (C6)
         v_lag = simulate_delayed_panel(series; seed = 7)
+        woy_full = Float64[mod(t - 1, 52) for t in 1:T]
         tri_d = make_delayed_triangle(
             v_lag, 20;
             locations = ["US", "S1", "S2", "S3"],
             levels = [:country, :province, :local, :local],
             parent_idxs = [1, 1, 2, 2],
+            week_of_year = woy_full,
         )
+        @test tri_d.week_of_year == woy_full[4:19]
         feats_d = build_universal_features(tri_d)
         @test all(==(1.0f0), feats_d.is_delayed)
         @test feats_d.c_mack_now[5, 1] >= feats_d.c_obs_now[5, 1]
         @test all(isfinite, feats_d.x_uni)
         @test all(isfinite, feats_d.dyn_stats)
+
+        # Input validation guards on SurveillanceTriangle
+        @test_throws ArgumentError SurveillanceTriangle(series[:, 1:10])
+        @test_throws ArgumentError SurveillanceTriangle(-abs.(series))
+        @test_throws ArgumentError SurveillanceTriangle(series; levels = [:bad, :local, :local, :local])
+        @test_throws ArgumentError SurveillanceTriangle(series; parent_idxs = [1, 1, 99, 2])
 
         # Prompt matrix API
         pm_blind = make_prompt_matrix(nothing, K)
@@ -67,11 +76,12 @@ using EpiJEPA
     end
 
     @testset "3. Exact Proper Scoring Rules & Calibration" begin
-        # Exact point prediction yields zero WIS & Energy Score
+        # Exact point prediction yields zero WIS, zero Energy Score & neutral bias (M3)
         sc0 = score_wis_23(fill(42.0, 50), 42.0)
         @test sc0.wis < 1e-12
         @test sc0.log_wis < 1e-12
         @test sc0.cov50 == 1.0 && sc0.cov95 == 1.0
+        @test abs(sc0.bias) < 1e-12
 
         # Well-calibrated normal draws
         rng = MersenneTwister(11)
@@ -80,15 +90,19 @@ using EpiJEPA
         @test sc1.wis > 0.0 && sc1.wis < 15.0
         @test sc1.cov50 == 1.0 && sc1.cov95 == 1.0
 
-        # Multivariate Energy Score non-negativity and exactness
+        # Multivariate Energy Score exactness + hand-computed 2-sample check:
+        # samples = [0; 2], y = [0] -> d1 = (0 + 2)/2 = 1.0, d2 = (0 + 2 + 2 + 0)/4 = 1.0 -> ES = 0.5
         mat_exact = fill(10.0, 20, 4)
         @test abs(score_energy(mat_exact, fill(10.0, 4))) < 1e-12
+        @test abs(score_energy(Float64[0.0; 2.0;;], [0.0]) - 0.5) < 1e-12
         @test score_energy(10.0 .+ randn(rng, 40, 4), fill(10.0, 4)) >= -1e-9
 
-        # Trend RPS & Presence Brier bounds
+        # Trend RPS & unclipped Presence Brier (M3)
         rps = score_trend_rps(fill(150.0, 40), fill(100.0, 40), 140.0, 100.0)
-        @test rps == 0.0  # Both are >+25% increase
-        @test 0.0 <= score_presence_brier(fill(5.0, 20), 5.0) <= 1.0
+        @test rps == 0.0  # Both are >+10% increase
+        @test score_presence_brier(fill(5.0, 20), 5.0) == 0.0
+        @test score_presence_brier(zeros(20), 0.0) == 0.0
+        @test score_presence_brier(zeros(20), 5.0) == 1.0
     end
 
     @testset "4. Lux.jl Forward + Zygote Gradient Checks (:universal & :moe)" begin
@@ -156,27 +170,51 @@ using EpiJEPA
         @test size(fc.rt_quantiles) == (23, 3)
         @test median(fc.samples[:, 6, 1]) > 15000.0  # Unclamped scale equivariance!
 
-        # Bit-for-bit Future-Data Perturbation Audit (max|diff| == 0.0)
-        max_diff = audit_causal_invariance(model, high_series, 21; seed = 123)
-        @test max_diff == 0.0
+        # Non-tautological Causal Prefix-Mask & Delayed Vintage Audits (C3)
+        max_diff_prefix = audit_causal_invariance(model, high_series, 21; seed = 123)
+        @test max_diff_prefix == 0.0
+        v_hi = simulate_delayed_panel(high_series; seed = 55)
+        max_diff_vintage = audit_causal_invariance(
+            model, v_hi, 21;
+            locations = ["US", "A", "B"], levels = [:country, :province, :province],
+            parent_idxs = [1, 1, 1], seed = 123,
+        )
+        @test max_diff_vintage == 0.0
 
-        # Baselines & Proper Score Evaluation
+        # Genuine K = 1 singleton inference & odd n_samples support (C7)
+        tri_k1 = SurveillanceTriangle(high_series[1:1, 1:20]; locations = ["US"], levels = [:country], parent_idxs = [1])
+        fc_k1 = forecast(model, tri_k1; n_samples = 5, seed = 99)
+        @test size(fc_k1.samples) == (5, N_HORIZONS, 1) && all(isfinite, fc_k1.samples)
+
+        # Baselines & Proper Score Evaluation (baselines emit rt_quantiles === nothing, C8)
         fc_pers = persistence_baseline(tri_hi; n_samples = 40, seed = 10)
         bl = causal_mack_renewal(tri_hi; n_samples = 40, seed = 11)
+        @test isnothing(fc_pers.rt_quantiles) && isnothing(bl.renewal_ar1.rt_quantiles)
         truth_mat = high_series[:, 16:24]' # (9, 3)
         ev = evaluate_forecasts(fc, truth_mat; eval_horizons = 0:3, baseline = fc_pers)
         @test ev.n == 12 && isfinite(ev.wis) && isfinite(ev.rel_wis) && isfinite(ev.energy_score)
+        @test_throws ArgumentError evaluate_forecasts(fc, truth_mat; eval_horizons = [99])
         ev_ren = evaluate_forecasts(bl.renewal_ar1, truth_mat; eval_horizons = 0:3, baseline = fc_pers)
         @test ev_ren.n == 12 && isfinite(ev_ren.wis)
 
-        # Trajectory pooling & causal matured-target adaptation
+        # Trajectory pooling preserves real rt_quantiles & rejects mismatched locations (M19)
         fc_pool = pool_forecasts([fc, bl.renewal_ar1])
         @test size(fc_pool.samples, 2) == N_HORIZONS
-        pairs = [(vec(fc.samples[:, 6, 1]), high_series[1, 21]), (vec(fc.samples[:, 7, 1]), high_series[1, 22])]
+        @test fc_pool.rt_quantiles == fc.rt_quantiles
+        tri_mis = SurveillanceTriangle(high_series[:, 1:20]; locations = ["B", "A", "US"], levels = [:country, :province, :province])
+        @test_throws ArgumentError pool_forecasts([fc, forecast(model, tri_mis; n_samples = 40, seed = 99)])
+
+        # Strictly causal matured-target adaptation using EARLIER origins matured before week 21 (H4)
+        fc_prev1 = forecast(model, SurveillanceTriangle(high_series[:, 1:18]; locations = ["US", "A", "B"], levels = [:country, :province, :province]); n_samples = 40, seed = 91)
+        fc_prev2 = forecast(model, SurveillanceTriangle(high_series[:, 1:19]; locations = ["US", "A", "B"], levels = [:country, :province, :province]); n_samples = 40, seed = 92)
+        pairs = [(vec(fc_prev1.samples[:, 6, 1]), high_series[1, 19]), (vec(fc_prev2.samples[:, 6, 1]), high_series[1, 20])]
         adj = causal_matured_adapt(fc.samples[:, 6:9, 1], pairs; adapt_bias = false)
         @test size(adj) == (40, 4) && all(isfinite, adj)
 
-        # JLD2 Checkpoint Round-Trip
+        # Fixed Student-t df state preserved untouched by training (C5)
+        @test model.st_readout.now_df_raw == Float32[0.9, 1.1, 1.3]
+
+        # Portable Versioned v2 JLD2 Checkpoint Round-Trip
         mktempdir() do tmp
             ck = joinpath(tmp, "test_epijepa.jld2")
             save_model(ck, model)
@@ -214,6 +252,10 @@ using EpiJEPA
         end
 
         sim_te = simulate_action_dataset(4; seed = 302, include_combined = true, disruptions = DISRUPTION_NAMES)
+        sim_te_clean_only = simulate_action_dataset(4; seed = 302, include_combined = true, disruptions = (:clean,))
+        # Isolated disruption RNG: requesting disruptions MUST NOT alter underlying truth or clean features (C2)
+        @test sim_te.y_branches == sim_te_clean_only.y_branches
+        @test sim_te.x_uni == sim_te_clean_only.x_uni
         @test size(sim_te.act_plans) == (ACT_DIM, 4, 5, TREE_K, 4)
         @test sim_te.plan_names == collect(ACTION_PLANS_TEST)
         for dname in DISRUPTION_NAMES
@@ -222,6 +264,8 @@ using EpiJEPA
             @test all(isfinite, sim_te.disruptions[dname].x_uni)
             @test size(sim_te.disruptions[dname].x_uni) == size(sim_te.x_uni)
         end
+        # Integer counts from exact inverse-CDF NB CRN (C9)
+        @test all(y -> y == floor(y), sim_te.y_branches)
 
         # 6b. Misspecified causal Renewal baseline monotonicity under contact reduction
         cm_flat = reshape(sim_te.c_mack_now, 5, TREE_K * 4)
@@ -289,6 +333,29 @@ using EpiJEPA
         @test size(cfc.samples) == (24, N_HORIZONS, 2, 3)
         @test cfc.plan_names == [:none, :contact]
         @test all(isfinite, cfc.samples)
+
+        # Odd n_samples support in both forecast_counterfactuals & evaluate_counterfactuals (C7)
+        cfc_odd = forecast_counterfactuals(res_model, tri, plans; plan_names = [:none, :contact], n_samples = 5, seed = 55)
+        @test size(cfc_odd.samples) == (5, N_HORIZONS, 2, 3)
+        sc_odd = evaluate_counterfactuals(res_model, sim_te; disruption = :clean, n_samples = 5, seed = 7)
+        @test isfinite(sc_odd.mean_eff_mae)
+        @test_throws ArgumentError evaluate_counterfactuals(res_model, sim_tr; disruption = :nonexistent)
+        @test_throws ArgumentError forecast_counterfactuals(res_model, tri, zeros(Float32, 3, 4, 2, 3))
+
+        # Residual readout auto-computes renewal baseline when base_renewal_log=nothing (M18)
+        f_tri = build_universal_features(tri)
+        zc_t, zb_t, mup_t, lvp_t, _, _ = EpiJEPA.encode_and_prior(
+            res_model.backbone, reshape(f_tri.x_uni, N_UNI_FEATS, CTX_LEN, 3, 1),
+            zeros(Float32, ACT_DIM, CTX_LEN, 3, 1), reshape(plans, ACT_DIM, 4, 2, 3, 1),
+            res_model.ps_backbone, res_model.st_backbone,
+        )
+        hp_t, _ = EpiJEPA.modulate_latents_paths(res_model.backbone, zb_t, reshape(mup_t, size(mup_t, 1), 1, 3), res_model.ps_backbone, res_model.st_backbone)
+        dmu_auto, sig_auto, _ = forward_action_readout(
+            res_model.readout, zc_t, hp_t, plans, f_tri.x_uni,
+            f_tri.c_obs_now, f_tri.c_mack_now, f_tri.lag_now_norm,
+            f_tri.log_anchor, f_tri.is_delayed, res_model.ps_readout, res_model.st_readout,
+        )
+        @test size(dmu_auto) == (N_HORIZONS, 1, 2, 3) && all(isfinite, dmu_auto) && all(isfinite, sig_auto)
 
         mktempdir() do tmp
             ck = joinpath(tmp, "test_action_epijepa.jld2")

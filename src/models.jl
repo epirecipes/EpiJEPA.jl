@@ -1,8 +1,8 @@
-"""Complete `Lux.jl` Multi-Pathogen JEPA World Models and Scale-Equivariant Trajectory Readouts.
+"""Complete `Lux.jl` Multi-Pathogen JEPA World Models and Anchor-Centered Trajectory Readouts.
 
-Exports two model families matching Experiments 18–20:
-  1. `MultiPathogenJEPA` + `ScaleEquivariantReadout` (`:universal` / LOPO champion across 15 diseases)
-  2. `RegimeMoEJEPA` + `RegimeMoEReadout` (`:moe` 4-expert FiLM regime-routed model with 50% prompt dropout)
+Exports two model families:
+  1. `MultiPathogenJEPA` + `ScaleEquivariantReadout(use_moe = false)` (`:universal` backbone)
+  2. `RegimeMoEJEPA` + `ScaleEquivariantReadout(use_moe = true)` (`:moe` 4-expert FiLM regime-routed model with 50% prompt dropout)
 """
 
 const W_FC_DRIFT = Float32[0.0, 0.0, 0.0, 0.10, 0.25, 0.55, 0.85, 1.15, 1.45]
@@ -266,10 +266,11 @@ end
 """
     ScaleEquivariantReadout(; d_model=64, hidden=96, use_moe=false)
 
-Scale-equivariant probabilistic trajectory readout (`LuxCore.AbstractLuxContainerLayer`) predicting
-relative log-deltas around the completeness-adaptive `log_anchor` with zero absolute upper count
-ceiling, per-scale learned AR(1) Student-t/Gaussian residual correlations, nonzero presence logits,
-and amortized 23-quantile weekly `R_t` estimates.
+Anchor-centered, scale-adaptive probabilistic trajectory readout (`LuxCore.AbstractLuxContainerLayer`)
+predicting relative log-deltas around `log_anchor` (with numerical cap `expm1(15) ≈ 3.27M/wk`),
+per-scale learned AR(1) correlations with fixed per-scale Student-t nowcast degrees of freedom
+(stored in Lux state `st.now_df_raw`), nonzero presence logits, and amortized 23-quantile 1-step
+fixed-kernel renewal-ratio estimates.
 """
 struct ScaleEquivariantReadout{N,MH,SN,SF,PH,RT} <: LuxCore.AbstractLuxContainerLayer{(:net, :mean_head, :scale_now_head, :scale_fc_head, :pos_head, :rt_net)}
     d_model::Int
@@ -309,7 +310,6 @@ function LuxCore.initialparameters(rng::AbstractRNG, r::ScaleEquivariantReadout)
         pos_head = LuxCore.initialparameters(rng, r.pos_head),
         rt_net = LuxCore.initialparameters(rng, r.rt_net),
         rho_logit = Float32[0.75, 0.55, 0.40],
-        now_df_raw = Float32[0.9, 1.1, 1.3],
         h_spread_log = zeros(Float32, N_HORIZONS, 3),
     )
     if r.use_moe
@@ -318,8 +318,20 @@ function LuxCore.initialparameters(rng::AbstractRNG, r::ScaleEquivariantReadout)
     return base
 end
 
+function LuxCore.initialstates(rng::AbstractRNG, r::ScaleEquivariantReadout)
+    return (
+        net = LuxCore.initialstates(rng, r.net),
+        mean_head = LuxCore.initialstates(rng, r.mean_head),
+        scale_now_head = LuxCore.initialstates(rng, r.scale_now_head),
+        scale_fc_head = LuxCore.initialstates(rng, r.scale_fc_head),
+        pos_head = LuxCore.initialstates(rng, r.pos_head),
+        rt_net = LuxCore.initialstates(rng, r.rt_net),
+        now_df_raw = Float32[0.9, 1.1, 1.3],
+    )
+end
+
 get_rho(ps) = 0.40f0 .+ 0.52f0 .* NNlib.sigmoid.(ps.rho_logit)
-get_now_df(ps, lv_oh::Matrix{Float32}) = vec(transpose(3.2f0 .+ NNlib.softplus.(ps.now_df_raw) .* 4.0f0) * lv_oh)
+get_now_df(st, lv_oh::Matrix{Float32}) = vec(transpose(3.2f0 .+ NNlib.softplus.(st.now_df_raw) .* 4.0f0) * lv_oh)
 
 function predict_rt_quantiles(r::ScaleEquivariantReadout, z_ctx, h_paths, x_uni, dyn_stats, r_probs, ps, st)
     # z_ctx: (D, T, N), h_paths: (D, 9, M, N), x_uni: (22, T, N)
@@ -427,6 +439,6 @@ function forward_readout(
     logit_pos = dropdims(mean(dropdims(ph_raw; dims = 1); dims = 2); dims = 2)  # (9, N)
     rt_q23, st_rt = predict_rt_quantiles(r, z_ctx, h_paths, x_uni, dyn_stats, r_probs, ps, st)
 
-    st_new = (net = st_net, mean_head = st_mh, scale_now_head = st_sn, scale_fc_head = st_sf, pos_head = st_ph, rt_net = st_rt)
+    st_new = (net = st_net, mean_head = st_mh, scale_now_head = st_sn, scale_fc_head = st_sf, pos_head = st_ph, rt_net = st_rt, now_df_raw = st.now_df_raw)
     return delta_mu, sigma_obs, logit_pos, rt_q23, st_new
 end

@@ -400,7 +400,7 @@ function simulate_multipathogen_dataset(
         u_d = rand(rng)
         delay_mode = u_d < 0.35 ? 1 : (u_d < 0.65 ? 2 : 3)
         c_rel, has_rel, lag_vec = _apply_reporting_triangle(rng, Y, t_ref, delay_mode)
-        woy = rand(rng) > 0.40 ? Float64[mod(sw + t_ref - CTX_LEN - 1 + p, 52) for p in 1:CTX_LEN] : nothing
+        woy = rand(rng) > 0.40 ? Float64[mod(sw + t_ref - CTX_LEN - 2 + p, 52) for p in 1:CTX_LEN] : nothing
 
         if rand(rng) < 0.15  # 15% single-node (K=1) dropout augmentation
             for k in 1:TREE_K

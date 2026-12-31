@@ -29,8 +29,8 @@ function score_wis_23(samples::AbstractVector{<:Real}, y_true::Real)
 
     cov50 = (y >= qs[7] && y <= qs[17]) ? 1.0 : 0.0
     cov95 = (y >= qs[2] && y <= qs[22]) ? 1.0 : 0.0
-    # Signed calibration bias in [-1, +1]
-    frac_above = mean(qs .> y)
+    # Tie-aware signed calibration bias in [-1, +1] (0.0 for exact deterministic forecast)
+    frac_above = mean(qs .> y) + 0.5 * mean(qs .== y)
     bias = 2.0 * frac_above - 1.0
     return (wis = wis, log_wis = log_wis, cov50 = cov50, cov95 = cov95, bias = bias, quantiles = qs)
 end
@@ -112,7 +112,7 @@ end
 Brier score for nonzero case presence `P(Y >= 1)`.
 """
 function score_presence_brier(samples::AbstractVector{<:Real}, y_true::Real)
-    p_pos = clamp(mean(Float64.(samples) .>= 1.0), P_FLOOR, 1.0 - P_FLOOR)
+    p_pos = mean(Float64.(samples) .>= 1.0)
     o_pos = y_true >= 1.0 ? 1.0 : 0.0
     return (p_pos - o_pos)^2
 end
@@ -120,7 +120,8 @@ end
 """
     compute_mce11(samples_list, truths) -> Float64
 
-Mean Calibration Error across all 11 central prediction intervals `(10%, 20%, ..., 98%)` of `QL_23`.
+Mean Calibration Error across all 11 central prediction intervals
+`(10%, 20%, 30%, 40%, 50%, 60%, 70%, 80%, 90%, 95%, 98%)` of `QL_23`.
 """
 function compute_mce11(samples_list::Vector{Vector{Float64}}, truths::Vector{Float64})
     n = length(truths)
@@ -152,7 +153,12 @@ function evaluate_forecasts(
     eval_horizons = 0:3,
     baseline::Union{Nothing,TrajectoryForecast} = nothing,
 )
-    h_idxs = Int[findfirst(==(h), fc.horizons) for h in eval_horizons]
+    h_idxs = Int[]
+    for h in eval_horizons
+        idx = findfirst(==(h), fc.horizons)
+        isnothing(idx) && throw(ArgumentError("Requested horizon $h not found in forecast horizons $(fc.horizons)"))
+        push!(h_idxs, idx)
+    end
     K = size(fc.samples, 3)
 
     wis_vals = Float64[]

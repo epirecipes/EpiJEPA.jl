@@ -6,13 +6,12 @@ and held-out OOD `:combined = contact + vax`) and five unseen zero-retraining op
 disruptions (`:backlog`, `:holiday_gap`, `:weekly_batch`, `:region_dropout`, `:ascert_step`).
 """
 
-@inline function _sample_negbin_crn(u_gamma::Float64, u_pois::Float64, mu::Float64, k::Float64)
+@inline function _sample_negbin_crn(u_unif::Float64, mu::Float64, k::Float64)
     mu <= 1e-8 && return 0.0
     r = max(k, 1e-3)
-    c = 1.0 / (9.0 * r)
-    g_mult = max(0.05, (1.0 - c + u_gamma * sqrt(c))^3)
-    lam = max(0.0, mu * g_mult)
-    return max(0.0, round(lam + sqrt(lam) * u_pois))
+    p = r / (r + mu)
+    u = clamp(u_unif, 1e-9, 1.0 - 1e-9)
+    return Float64(quantile(NegativeBinomial(r, p), u))
 end
 
 function _simulate_action_tree(
@@ -127,7 +126,7 @@ function _simulate_action_tree(
             imp[z] = rand(rng) * min(0.3, 0.015 * z_sc + 0.08)
             p_ph[z], p_amp[z], p_per[z] = ph, pa, pp
             for t in 1:4
-                Y_hist[z, t] = _sample_negbin_crn(randn(rng), randn(rng), z_sc * (0.65 + 0.70 * rand(rng)), disp_k[z])
+                Y_hist[z, t] = _sample_negbin_crn(rand(rng), z_sc * (0.65 + 0.70 * rand(rng)), disp_k[z])
                 s_z = max(1.0, s_z - Y_hist[z, t])
             end
             S_cur[z] = s_z
@@ -141,11 +140,21 @@ function _simulate_action_tree(
         Y_hist[1, t] = sum(@view Y_hist[2:5, t])
     end
 
+    # Record true week-by-week node-specific historical exposure (no retrospective hotspot overwrite)
+    act_hist_nodes = zeros(Float32, ACT_DIM, total_ctx, TREE_K)
+
     # Roll history t = 5..24
     for t in 5:total_ctx
         prov_tots = Float64[sum(@view Y_hist[z_range, max(1, t - 2):(t - 1)]) for (_, z_range) in prov_zones]
         hot_p = prov_zones[argmax(prov_tots)][1]
+        hot_z = prov_zones[hot_p - 1][2]
         a_c, a_v, a_f = Float64(act_hist_full[1, t]), Float64(act_hist_full[2, t]), Float64(act_hist_full[3, t])
+        for k in 1:TREE_K
+            act_hist_nodes[:, t, k] .= @view act_hist_full[:, t]
+            if !(k == 1 || k == hot_p || (k in hot_z))
+                act_hist_nodes[3, t, k] = 0.0f0
+            end
+        end
         for (p_node, z_range) in prov_zones
             for z in z_range
                 a_v > 0.0 && (S_cur[z] = max(1.0, S_cur[z] * (1.0 - a_v)))
@@ -157,7 +166,7 @@ function _simulate_action_tree(
                 c_mult = (1.0 - a_c) * (1.0 - (p_node == hot_p ? a_f : 0.0))
                 lam = gws[1, z] * Y_hist[z, t - 1] + gws[2, z] * Y_hist[z, t - 2] + gws[3, z] * Y_hist[z, t - 3] + gws[4, z] * Y_hist[z, t - 4]
                 mu = min(base_rt * c_mult * lam + imp[z], cap_y)
-                y_new = min(_sample_negbin_crn(randn(rng), randn(rng), mu, disp_k[z]), 0.70 * S_cur[z] + 1.0)
+                y_new = min(_sample_negbin_crn(rand(rng), mu, disp_k[z]), floor(0.70 * S_cur[z] + 1.0))
                 Y_hist[z, t] = y_new
                 S_cur[z] = max(1.0, S_cur[z] - y_new)
             end
@@ -173,8 +182,7 @@ function _simulate_action_tree(
     hot_p_ref = prov_zones[argmax(prov_tots_ref)][1]
 
     crn_dev = 0.045 .* randn(rng, TREE_K, n_fc)
-    crn_u1 = randn(rng, TREE_K, n_fc)
-    crn_u2 = randn(rng, TREE_K, n_fc)
+    crn_u = rand(rng, TREE_K, n_fc)
 
     c_mag = Float32(0.25 + 0.35 * rand(rng))
     v_mag = Float32(0.04 + 0.07 * rand(rng))
@@ -214,7 +222,7 @@ function _simulate_action_tree(
                     c_mult = (1.0 - a_c) * (1.0 - (p_node == hot_p_ref ? a_f : 0.0))
                     lam = gws[1, z] * Y_buf[z, tb - 1] + gws[2, z] * Y_buf[z, tb - 2] + gws[3, z] * Y_buf[z, tb - 3] + gws[4, z] * Y_buf[z, tb - 4]
                     mu = min(base_rt * c_mult * lam + imp[z], cap_y)
-                    y_new = min(_sample_negbin_crn(crn_u1[z, step], crn_u2[z, step], mu, disp_k[z]), 0.70 * S_b[z] + 1.0)
+                    y_new = min(_sample_negbin_crn(crn_u[z, step], mu, disp_k[z]), floor(0.70 * S_b[z] + 1.0))
                     Y_buf[z, tb] = y_new
                     S_b[z] = max(1.0, S_b[z] - y_new)
                 end
@@ -239,7 +247,7 @@ function _simulate_action_tree(
     return (
         Y_hist = Y_hist,
         Y_branches = Y_branches,
-        act_hist = copy(@view act_hist_full[:, (total_ctx - CTX_LEN + 1):total_ctx]),
+        act_hist_nodes = copy(@view act_hist_nodes[:, (total_ctx - CTX_LEN + 1):total_ctx, :]),
         act_plans = act_plans,
         s_frac_ref = s_frac_ref,
         hot_prov = hot_p_ref,
@@ -247,11 +255,69 @@ function _simulate_action_tree(
     )
 end
 
+function _apply_disruption_to_triangle(
+    rng_dis::AbstractRNG,
+    c_rel_clean::Array{Float64,3},
+    has_rel_clean::Matrix{Float32},
+    lag_vec_clean::Vector{Float64},
+    disruption::Symbol,
+)
+    prov_zones = ((2, 6:8), (3, 9:11), (4, 12:14), (5, 15:16))
+    c_rel = copy(c_rel_clean)
+    has_rel = copy(has_rel_clean)
+    lag_vec = copy(lag_vec_clean)
+    disruption === :clean && return c_rel, has_rel, lag_vec
+
+    if disruption === :backlog
+        m1 = 0.15 + 0.20 * rand(rng_dis)
+        m2 = 0.35 + 0.20 * rand(rng_dis)
+        c_rel[6:TREE_K, 1, end] .*= m1
+        c_rel[6:TREE_K, 1, end - 1] .*= m2
+        c_rel[6:TREE_K, 2, end - 1] .= min.(c_rel[6:TREE_K, 2, end - 1], c_rel[6:TREE_K, 1, end - 1])
+    elseif disruption === :holiday_gap
+        c_rel[6:TREE_K, 1, end] .*= 0.20
+    elseif disruption === :weekly_batch
+        mults = Float64[0.30, 1.70, 0.30, 1.70]
+        for j in 1:4
+            pos = CTX_LEN - 4 + j
+            c_rel[6:TREE_K, 1, pos] .*= mults[j]
+            for k in 2:4
+                c_rel[6:TREE_K, k, pos] .= min.(c_rel[6:TREE_K, k, pos], c_rel[6:TREE_K, 1, pos])
+            end
+        end
+    elseif disruption === :region_dropout
+        p_idx = argmax(c_rel[2:5, 1, end - 2])
+        _, z_range = prov_zones[p_idx]
+        c_rel[z_range, 1, (end - 1):end] .= 0.0
+        for k in 2:4, pos in (CTX_LEN - 1):CTX_LEN
+            c_rel[z_range, k, pos] .= min.(c_rel[z_range, k, pos], c_rel[z_range, 1, pos])
+        end
+    elseif disruption === :ascert_step
+        c_rel[6:TREE_K, :, (end - 3):end] .*= 0.50
+    else
+        throw(ArgumentError("Unknown disruption symbol $disruption; expected one of $DISRUPTION_NAMES"))
+    end
+
+    # Recompute exact additive provincial and national aggregates after leaf-level disruption
+    for (p_node, z_range) in prov_zones
+        for k in 1:4, pos in 1:CTX_LEN
+            c_rel[p_node, k, pos] = sum(@view c_rel[z_range, k, pos])
+        end
+    end
+    for k in 1:4, pos in 1:CTX_LEN
+        c_rel[1, k, pos] = sum(@view c_rel[2:5, k, pos])
+    end
+
+    return c_rel, has_rel, lag_vec
+end
+
 """
     apply_operational_disruption(rng, Y_hist, delay_mode, disruption::Symbol)
 
-Build a 4-release reporting triangle `(c_rel, has_rel, lag_vec)` with optional unseen operational
-disruption: `:clean`, `:backlog`, `:holiday_gap`, `:weekly_batch`, `:region_dropout`, or `:ascert_step`.
+Build a 4-release reporting triangle `(c_rel, has_rel, lag_vec)` (`delay_mode in 1:3` for
+settled, fast delay, slow delay) and apply an optional operational disruption (`:clean`, `:backlog`,
+`:holiday_gap`, `:weekly_batch`, `:region_dropout`, or `:ascert_step`) while preserving exact
+hierarchical additivity.
 """
 function apply_operational_disruption(
     rng::AbstractRNG,
@@ -259,6 +325,8 @@ function apply_operational_disruption(
     delay_mode::Int,
     disruption::Symbol = :clean,
 )
+    delay_mode in (1, 2, 3) || throw(ArgumentError("delay_mode must be 1 (settled), 2 (fast delay), or 3 (slow delay); got $delay_mode"))
+    size(Y_hist) == (TREE_K, 24) || throw(ArgumentError("Y_hist must have shape ($TREE_K, 24), got $(size(Y_hist))"))
     prov_zones = ((2, 6:8), (3, 9:11), (4, 12:14), (5, 15:16))
     t_ref = 25
     c_rel = zeros(Float64, TREE_K, 4, CTX_LEN)
@@ -308,39 +376,7 @@ function apply_operational_disruption(
         end
     end
 
-    if disruption === :backlog
-        c_rel[:, 1, end] .*= (0.15 + 0.20 * rand(rng))
-        c_rel[:, 1, end - 1] .*= (0.35 + 0.20 * rand(rng))
-        c_rel[:, 2, end - 1] .= min.(c_rel[:, 2, end - 1], c_rel[:, 1, end - 1])
-    elseif disruption === :holiday_gap
-        c_rel[:, 1, end] .*= 0.20
-    elseif disruption === :weekly_batch
-        mults = Float64[0.30, 1.70, 0.30, 1.70]
-        for j in 1:4
-            pos = CTX_LEN - 4 + j
-            c_rel[:, 1, pos] .*= mults[j]
-            for k in 2:4
-                c_rel[:, k, pos] .= min.(c_rel[:, k, pos], c_rel[:, 1, pos])
-            end
-        end
-    elseif disruption === :region_dropout
-        p_idx = argmax(c_rel[2:5, 1, end - 2])
-        p_node, z_range = prov_zones[p_idx]
-        c_rel[z_range, 1, (end - 1):end] .= 0.0
-        c_rel[p_node, 1, (end - 1):end] .= 0.0
-        for pos in (CTX_LEN - 1):CTX_LEN
-            c_rel[1, 1, pos] = sum(@view c_rel[2:5, 1, pos])
-        end
-        for k in 2:4, pos in (CTX_LEN - 1):CTX_LEN
-            c_rel[:, k, pos] .= min.(c_rel[:, k, pos], c_rel[:, 1, pos])
-        end
-    elseif disruption === :ascert_step
-        c_rel[:, :, (end - 3):end] .*= 0.50
-    elseif disruption !== :clean
-        throw(ArgumentError("Unknown disruption symbol $disruption; expected one of $DISRUPTION_NAMES"))
-    end
-
-    return c_rel, has_rel, lag_vec
+    return _apply_disruption_to_triangle(rng, c_rel, has_rel, lag_vec, disruption)
 end
 
 """
@@ -411,9 +447,10 @@ function simulate_action_dataset(
         Anc[:, ti] .= f.log_anchor
         IsD[:, ti] .= f.is_delayed
 
-        for dis in disruptions
+        for (dis_i, dis) in enumerate(disruptions)
             dis === :clean && continue
-            crd, hrd, lvd = apply_operational_disruption(rng, st.Y_hist, dmode, dis)
+            rng_dis = MersenneTwister((seed + 1) * 100_003 + ti * 31 + dis_i)
+            crd, hrd, lvd = _apply_disruption_to_triangle(rng_dis, cr, hr, lv, dis)
             fd = build_universal_features(SurveillanceTriangle(crd, hrd, lvd, loc_names, lv_syms, TREE_PARENTS, 1, woy))
             ds = dis_store[dis]
             ds.x_uni[:, :, :, ti] .= fd.x_uni
@@ -424,12 +461,11 @@ function simulate_action_dataset(
             ds.is_delayed[:, ti] .= fd.is_delayed
         end
 
+        ActH[:, :, :, ti] .= st.act_hist_nodes
         hot_p = st.hot_prov
         hot_z = prov_zones[hot_p - 1][2]
         for k in 1:TREE_K
             in_hot = (k == 1 || k == hot_p || (k in hot_z))
-            ActH[:, :, k, ti] .= st.act_hist
-            !in_hot && (ActH[3, :, k, ti] .= 0.0f0)
             for j in 1:n_branches
                 ActP[:, :, j, k, ti] .= @view st.act_plans[:, :, j]
                 !in_hot && (ActP[3, :, j, k, ti] .= 0.0f0)

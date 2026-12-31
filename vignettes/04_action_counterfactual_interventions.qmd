@@ -13,8 +13,8 @@ In this vignette we demonstrate the action-conditioned counterfactual module in 
 
 1. **Paired Common Random Numbers (CRN) Counterfactual Outbreak Trees (`simulate_action_dataset`):** Training sees only single-lever plans (`:none`, `:contact`, `:vax`, `:focal`), while held-out evaluation introduces an **unseen out-of-distribution (OOD) nonlinear combination** (`:combined = :contact + :vax`) alongside **five unseen operational surveillance disruptions** (`:backlog`, `:holiday_gap`, `:weekly_batch`, `:region_dropout`, `:ascert_step`).
 2. **Constant-Input-Free `ActionEpiJEPA` & `Residual-JEPA-Renewal` (`fit_action_epijepa`):** Routes static scale/level covariates out of the temporal encoder, rolls all `J` counterfactual branches forward in a **single batched AdaLN-zero pass** (`AdaLNARPredictor`), regularizes latents with Stein LogDet `ScaleBalancedSACReg`, and optionally learns log-residual corrections orthogonal to a misspecified causal Renewal baseline (`compute_misspecified_renewal_base`).
-3. **Strict Representation Control (`:untrained_enc`):** Verifies that learned JEPA world-model latents improve OOD counterfactual composition and disruption resilience over an identical frozen random encoder + trained readout.
-4. **Custom Counterfactual Planning (`forecast_counterfactuals`):** Evaluates custom multi-week intervention schedules on any `SurveillanceTriangle`.
+3. **Representation Control (`:untrained_enc`):** Compares learned JEPA world-model latents against an identical frozen random encoder + trained readout under matching budgets.
+4. **Custom Simulator-Conditional Planning (`forecast_counterfactuals`):** Evaluates custom 4-week intervention schedules on any `SurveillanceTriangle`. *(Note: training treatments are randomized/unconfounded with constant 4-week levers `a_contact ∈ [0.25, 0.60]`, `a_vax ∈ [0.04, 0.11]`, `a_focal ∈ [0.35, 0.65]`; real-data projections are simulator-conditional what-if scenarios, not observational causal identification.)*
 
 ```{julia}
 using EpiJEPA
@@ -27,7 +27,7 @@ gr()
 
 ## 1. Paired CRN Counterfactual Training & OOD Stress Test Sets
 
-Every synthetic tree shares identical stochastic process noise (`_sample_negbin_crn`) across all `J` counterfactual branches so ground-truth intervention effects $\Delta_j = \log(1 + Y_{\text{none}}) - \log(1 + Y_j)$ isolate true causal policy impact rather than Monte Carlo noise.
+Every synthetic tree shares identical uniform inverse-CDF Negative Binomial innovations (`_sample_negbin_crn`) across all `J` counterfactual branches so ground-truth simulator effects $\Delta_j = \log(1 + Y_{\text{none}}) - \log(1 + Y_j)$ isolate simulator policy response under randomized treatment assignment without Monte Carlo branch divergence. Disruption stress tests copy each tree's clean reporting triangle and apply each disruption via an isolated RNG stream.
 
 ```{julia}
 sim_train = simulate_action_dataset(24; seed = 2026, include_combined = false)
@@ -177,20 +177,11 @@ plans[1, :, 4, :] .= 0.35f0; plans[2, :, 4, :] .= 0.10f0; plans[4, :, 4, :] .= 1
 cfc = forecast_counterfactuals(m_res, tri, plans; plan_names = plan_names, n_samples = 100, seed = 77)
 
 p_cf = plot(
+    cfc;
+    location = 1,
     size = (760, 360),
-    xlabel = "Horizon (weeks relative to forecast origin)",
-    ylabel = "Weekly Cases (National)",
-    title = "CRN-Coupled Counterfactual Intervention Trajectories (Residual-JEPA-Renewal)",
-    legend = :topleft,
+    title = "CRN-Coupled Simulator-Conditional Counterfactuals (Residual-JEPA-Renewal)",
 )
-p_cols = [:black, :steelblue, :forestgreen, :crimson]
-for (j, pname) in enumerate(cfc.plan_names)
-    s_mat = cfc.samples[:, :, j, 1]  # (M, 9)
-    med = [median(view(s_mat, :, h)) for h in 1:N_HORIZONS]
-    q05 = [quantile(view(s_mat, :, h), 0.05) for h in 1:N_HORIZONS]
-    q95 = [quantile(view(s_mat, :, h), 0.95) for h in 1:N_HORIZONS]
-    plot!(p_cf, cfc.horizons, med; ribbon = (med .- q05, q95 .- med), fillalpha = 0.14, lw = 2.2, color = p_cols[j], label = String(pname))
-end
 vline!(p_cf, [-0.5]; color = :gray, ls = :dash, label = "Intervention onset")
 p_cf
 ```
