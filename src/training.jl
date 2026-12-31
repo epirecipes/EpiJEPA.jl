@@ -325,6 +325,9 @@ function load_model(path::AbstractString)
             elseif mtype === :long_horizon_jepa
                 bb, ro = _build_long_horizon_components(cfg)
                 return LongHorizonJEPAModel(bb, ps_bb, st_bb, ro, ps_ro, st_ro, cfg, hist)
+            elseif mtype === :nowcast_jepa
+                bb, ro = _build_nowcast_components(cfg)
+                return NowcastJEPAModel(bb, ps_bb, st_bb, ro, ps_ro, st_ro, cfg, hist)
             else
                 throw(ArgumentError("Unsupported checkpoint model_type: $mtype"))
             end

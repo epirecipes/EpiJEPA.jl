@@ -9,9 +9,10 @@
 - **100% Synthetic Zero-Shot Pretraining:** Train hierarchical autoregressive JEPA world models purely on coherent 16-node synthetic outbreak trees (`simulate_multipathogen_dataset`) across orders of magnitude (`18..45,000 cases/wk`) and 3 surveillance delay regimes (settled, fast clean delay, slow outage-prone delay)—zero real labels required.
 - **Anchor-Centered, Scale-Adaptive Geometry:** Relative log-delta inputs and outputs (`build_universal_features`, `ScaleEquivariantReadout`, numerical cap `expm1(15) ≈ 3.27M cases/wk`) adapt smoothly from sparse single-digit counts to >100,000-case/week national waves.
 - **Precision-Weighted Empirical-Bayes Mack Conditioning:** Strictly causal online chain-ladder completion ratios `(f01, f12, f23)` shrunk in log-space (`r = q² / (q² + 0.12)`) damp lag-0 batch-upload spikes while adapting online to unfamiliar reporting delays.
-- **Four Pure-Lux.jl Architectures:**
+- **Five Pure-Lux.jl Architectures:**
   - `:universal` (`MultiPathogenJEPA`, smooth-archetype generic multi-pathogen backbone),
   - `:moe` (`RegimeMoEJEPA`, 4-expert FiLM regime-routed model with settled-dynamics tokens and optional 50%-dropout textbook pathogen prompting),
+  - `NowcastJEPA` & `NowcastReadout` (`simulate_nowcast_dataset`, `fit_nowcast_jepa`, `nowcast`, `evaluate_nowcast`, `audit_nowcast_invariance`): compositional `AbstractDynamicsPrior` (built-in archetypes + `CustomDynamicsPrior` plug-in) × `CompositionalReportingPrior` (overdispersion, drift, surge congestion, outage/backlog dumps, daily onset/report DoW) powering a 2D Axial reporting-triangle JEPA with monotonicity-preserving remaining-count nowcasting (`Y_t >= C_obs_t`) across both daily and weekly cadences,
   - `ActionEpiJEPA` & `Residual-JEPA-Renewal` (`fit_action_epijepa`, `forecast_counterfactuals`, `evaluate_counterfactuals`): constant-input-free action-conditioned counterfactual world models with single-pass AdaLN-zero (`AdaLNARPredictor`) rollouts, Stein LogDet `ScaleBalancedSACReg`, paired CRN counterfactual simulation (`simulate_action_dataset`), and a 5-disruption operational stress harness (`apply_operational_disruption`),
   - `MultiModalSeasonalJEPA` & `StreamGatedPeakReadout` (`fit_long_horizon_epijepa`, `forecast_long_horizon`, `evaluate_long_horizon`): long-horizon (`104w → 26w`) multi-scale Fourier world models fusing clinical cases, leading wastewater (`1–3w` lead), and genomic variant frequency with stream-aligned modality dropout, zero-initialized volatility-anchored residual calibration over Level-Anchored Seasonal Climatology (`baseline_seasonal_climatology`), and peak height/timing scoring.
 - **Proper Scoring & Causal Auditing:** Built-in 23-quantile `WIS`, `LogWIS`, 11-range `MCE`, Multivariate `Energy Score`, Ordinal `Trend RPS`, Presence `Brier`, strictly causal matured-target spread adaptation (`causal_matured_adapt`), and non-tautological causal invariance auditing (`audit_causal_invariance`) over both causal attention masks and delayed vintage panels.
@@ -56,7 +57,7 @@ plot(fc; location = 1, truth = truth[:, 1])
 
 ## Documentation & Vignettes
 
-Full documentation (including architecture guides, **Building Your Own JEPA & Custom Simulator**, API reference, and all 5 rendered vignettes) is published at https://epirecip.es/EpiJEPA.jl/dev/.
+Full documentation (including architecture guides, **Building Your Own JEPA & Custom Simulator**, API reference, and all 6 rendered vignettes) is published at https://epirecip.es/EpiJEPA.jl/dev/.
 
 Executable Quarto vignettes live in `vignettes/` and are bundled into the `Documenter.jl` site (`docs/make.jl`):
 1. `01_getting_started.qmd` — Synthetic pretraining, `Lux.jl` architecture, probabilistic fan plots, and proper scoring.
@@ -64,3 +65,4 @@ Executable Quarto vignettes live in `vignettes/` and are bundled into the `Docum
 3. `03_tycho_multipathogen_zeroshot.qmd` — Zero-shot multi-pathogen forecasting and unsupervised latent manifolds on Project Tycho US diseases.
 4. `04_action_counterfactual_interventions.qmd` — Action-conditioned counterfactual intervention rollouts (`ActionEpiJEPA` & `Residual-JEPA-Renewal`), held-out OOD lever composition, and 5-disruption zero-retraining resilience.
 5. `05_long_horizon_multistream_seasonal.qmd` — Long-horizon (`104w → 26w`) multi-stream seasonal forecasting (`MultiModalSeasonalJEPA` + `StreamGatedPeakReadout`), paired biomarker & wastewater-outage ablations, and closing the off-season shock-prior tax.
+6. `06_compositional_universal_nowcasting.qmd` — Compositional `AbstractDynamicsPrior × CompositionalReportingPrior` universal nowcasting (`NowcastJEPA`), custom SIR plug-in, daily weekend DoW & weekly lag-0 outage benchmarks, and bit-for-bit lower-right causal invariance auditing.

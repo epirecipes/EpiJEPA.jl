@@ -1,0 +1,226 @@
+---
+title: "06. Compositional Universal Nowcasting (`NowcastJEPA`)"
+subtitle: "Mix-and-Match Disease Dynamics × Reporting Process Priors, 2D Axial Attention & Outage-Resilient Zero-Shot Nowcasting"
+author: "Simon D. W. Frost"
+format: html
+---
+
+## Overview
+
+Nowcasting right-truncated surveillance counts is fundamentally more universal across pathogens than multi-week forecasting: the underlying infections have already occurred, and every reporting triangle carries self-calibrating revision geometry alongside short-term dynamical smoothness.
+
+`EpiJEPA.jl` separates synthetic nowcasting priors along two orthogonal, mix-and-match axes:
+1. **Axis 1 (`AbstractDynamicsPrior`):** Swappable pathogen-agnostic epidemic curve generators (`WavePlateauPrior`, `SeasonalSIRSPrior`, `StochasticTSIRPrior`, `EndemicBurstPrior`, `RegimeShiftPrior`) plus **`CustomDynamicsPrior`** for plugging in any custom simulator (e.g. `Sellke.jl`, `JumpProcesses.jl`, or a compartmental SIR model).
+2. **Axis 2 (`CompositionalReportingPrior`):** Composable reporting operators applying parametric/mixture delay PMFs, Dirichlet-Multinomial overdispersion, AR(1) delay drift + surge-coupled congestion, mass-conserving report-date outages with backlog dumps, and daily onset/report-date day-of-week modulation across arbitrary active horizons (`d_act ∈ 2..14`).
+
+In this vignette we compose built-in priors with a custom stochastic SIR plug-in, train a single 2D Axial `NowcastJEPA` + monotonicity-preserving `NowcastReadout` (`Y_t >= C_obs_t`), benchmark it zero-shot across **daily hospital triangles**, **ultra-slow weekly triangles**, and **sudden lag-0 reporting outages**, and certify `audit_nowcast_invariance == 0.0`.
+
+```{julia}
+using EpiJEPA
+using Distributions
+using Plots
+using Random
+using Statistics
+
+gr()
+```
+
+## 1. Mixing Built-In Priors with a Custom Stochastic SIR Plug-In
+
+Any Julia function `(rng, T, scale, is_daily) -> Vector{Float64}` wraps into `CustomDynamicsPrior` and composes seamlessly with `CompositionalReportingPrior`—no changes to the reporting simulator or JEPA architecture required.
+
+```{julia}
+function custom_stochastic_sir(rng::AbstractRNG, T::Int, scale::Float64, is_daily::Bool)
+    N_pop = max(scale * (is_daily ? 120.0 : 35.0), 600.0)
+    S = N_pop * (0.60 + 0.25 * rand(rng))
+    I = max(2.0, scale * (0.3 + 0.9 * rand(rng)))
+    Ip = I
+    r0 = is_daily ? (1.15 + 0.20 * rand(rng)) : (1.55 + 0.75 * rand(rng))
+    wane = is_daily ? 0.0025 : 0.015
+    disp = 4.5 + 10.0 * rand(rng)
+    y = zeros(Float64, T)
+    for t in 1:T
+        mu = min(0.70 * S, r0 * (S / N_pop) * (0.70 * I + 0.30 * Ip + 0.0002 * N_pop))
+        p_nb = clamp(disp / (disp + max(mu, 1e-6)), 1e-6, 1.0 - 1e-6)
+        ni = mu <= 1e-6 ? 0.0 : min(S, Float64(rand(rng, NegativeBinomial(disp, p_nb))))
+        S = clamp(S - ni + wane * (N_pop - S), 1.0, N_pop)
+        Ip, I = I, ni
+        y[t] = ni
+    end
+    return y
+end
+
+dynamics_lib = vcat(default_dynamics_priors(), AbstractDynamicsPrior[CustomDynamicsPrior(custom_stochastic_sir)])
+reporting_lib = CompositionalReportingPrior(
+    enable_overdispersion = true,
+    enable_delay_drift = true,
+    enable_surge_congestion = true,
+    enable_outage_backlog = true,
+    enable_report_dow = true,
+    wide_daily_onset_dow = true,
+    balanced_clean_mix = true,
+)
+
+ds_train = simulate_nowcast_dataset(
+    512;
+    dynamics_priors = dynamics_lib,
+    reporting_prior = reporting_lib,
+    daily_prob = 0.45,
+    include_diag = false,
+    seed = 2026,
+)
+println("2D cell tensor shape : ", size(ds_train.x_cell), "  (F_cell, D_max, T_ctx, N)")
+println("Row feature shape    : ", size(ds_train.x_row), "  (F_row, T_ctx, N)")
+println("Daily share          : ", round(100 * mean(ds_train.is_daily); digits = 1), "% | Y range: ", extrema(ds_train.y_true))
+```
+
+## 2. Two-Stage Pure-JEPA 2D Axial Training (`Lux.jl` + `Zygote.jl`)
+
+Stage 1 pretrains `NowcastJEPA` (2D Axial delay × causal-time attention) to predict the completed lower-right triangle latents with Stein LogDet `SACReg` and physical probes (final count, delay drift, outage indicator). Stage 2 freezes the backbone and trains `NowcastReadout` on non-negative remaining counts $R_t = Y_t - C_{\text{obs}, t} \ge 0$ using 23-quantile WIS, Energy Score, and 11-range Soft-PIT.
+
+```{julia}
+cfg = NowcastConfig(
+    d_cell = 24,
+    d_model = 48,
+    d_latent_u = 10,
+    n_heads = 4,
+    hidden_readout = 64,
+    pretrain_epochs = 16,
+    head_epochs = 18,
+    batch_size = 32,
+    head_batch_size = 64,
+    n_train_paths = 12,
+    include_diag = false,
+    verbose = false,
+    seed = 42,
+)
+model = fit_nowcast_jepa(ds_train; config = cfg)
+
+# Verify portable schema_version = 2 JLD2 checkpoint serialization
+ckpt_tmp = "nowcast_jepa_demo.jld2"
+save_model(ckpt_tmp, model)
+reloaded = load_model(ckpt_tmp)
+
+plot(
+    plot(model.history["backbone_loss"]; lw = 2.2, label = "Stage 1: Lower-Right JEPA ELBO",
+         xlabel = "Epoch", ylabel = "Loss", title = "2D Axial World-Model Pretraining", titlefontsize = 10),
+    plot(model.history["readout_loss"]; lw = 2.2, color = :darkorange, label = "Stage 2: Monotonic Proper-Scoring Readout",
+         xlabel = "Epoch", ylabel = "Loss", title = "Remaining-Count Readout Calibration", titlefontsize = 10);
+    layout = (1, 2), size = (840, 300),
+)
+```
+
+## 3. Zero-Shot Cross-System Benchmark (Daily, Slow Weekly & Lag-0 Outage)
+
+We evaluate the single frozen `NowcastJEPA` model zero-shot across **three distinct held-out surveillance regimes** (`18` unseen triangles per regime) against strictly causal `baseline_mack_nowcast` and `baseline_empirical_dow_nowcast`:
+1. **Daily Hospital Admissions (`d_act = 14d`):** Strong weekend onset troughs + weekend report-date suppression.
+2. **Ultra-Slow Weekly Surveillance (`d_act = 8w`):** Heavy reporting lag with very small lag-0 completeness + overdispersion.
+3. **Outage-Prone Weekly Surveillance (`d_act = 5w`):** Sudden lag-0 upload outage (`C_obs = 0` at `h = 0`) on the latest week.
+
+```{julia}
+ex_daily, ex_outage, ex_daily_truth, ex_outage_truth, ex_daily_full, ex_outage_full = let
+    rep_ev = CompositionalReportingPrior(
+        enable_overdispersion = true, enable_delay_drift = true,
+        enable_surge_congestion = true, enable_outage_backlog = true,
+        enable_report_dow = true, wide_daily_onset_dow = true, balanced_clean_mix = false,
+    )
+    regimes = [
+        ("Daily Hospital (14d, Weekend DoW)", true,  14, false),
+        ("Slow Weekly Vector (8w, Low Lag-0)", false, 8, false),
+        ("Weekly Lag-0 Outage (5w, h=0 -> 0)", false, 5, true),
+    ]
+
+    s_dy, s_out, s_dy_tr, s_out_tr, s_dy_f, s_out_f = nothing, nothing, nothing, nothing, nothing, nothing
+
+    for (r_idx, (lbl, is_d, d_act, force_out)) in enumerate(regimes)
+        rng = MersenneTwister(5000 + r_idx)
+        rw_j, rw_e = Float64[], Float64[]
+        h0_j, h0_e = Float64[], Float64[]
+        lw_j, lw_e, lw_m = Float64[], Float64[], Float64[]
+        c95_j, c95_e, c95_m = Float64[], Float64[], Float64[]
+        mce_j, mce_e, mce_m = Float64[], Float64[], Float64[]
+
+        for ti in 1:18
+            dp = dynamics_lib[mod1(ti, length(dynamics_lib))]
+            sc = exp(log(80.0) + rand(rng) * (log(4000.0) - log(80.0)))
+            sdow = is_d ? rand(rng, 0:6) : 0
+            y_raw = sample_incidence(dp, rng, T_CTX_NC + 4, sc, is_d)
+            N_full, meta = apply_reporting_prior(rep_ev, rng, y_raw, d_act; is_daily = is_d, start_dow = sdow)
+            N_win = copy(@view N_full[(end - T_CTX_NC + 1):end, :])
+            y_tr  = copy(@view meta.y_settled[(end - d_act + 2):end])
+
+            if force_out
+                # Simulate complete lag-0 reporting feed outage at h = 0 (cases spill into lag 1)
+                N_win[end, 2] += N_win[end, 1]
+                N_win[end, 1] = 0.0
+            end
+
+            tri = ReportingTriangle2D(N_win; is_daily = is_d, start_dow = mod(sdow + 4, 7), location = lbl)
+            fc_j = nowcast(reloaded, tri; n_samples = 150, seed = 100 + ti)
+            fc_m = baseline_mack_nowcast(tri; n_samples = 150, seed = 200 + ti)
+            fc_e = baseline_empirical_dow_nowcast(tri; n_samples = 150, seed = 300 + ti)
+
+            # Verify strict physical monotonicity Y_t >= C_obs_t on every sample!
+            for j in 1:(d_act - 1)
+                @assert all(fc_j.samples[:, j] .>= fc_j.observed_trunc[j] - 1e-8)
+            end
+
+            if r_idx == 1 && ti == 2
+                fc_orig = nowcast(model, tri; n_samples = 150, seed = 100 + ti)
+                @assert maximum(abs.(fc_j.samples .- fc_orig.samples)) == 0.0
+                s_dy, s_dy_tr, s_dy_f = (jepa = fc_j, emp = fc_e), y_tr, N_win
+            elseif r_idx == 3 && ti == 3
+                s_out, s_out_tr, s_out_f = (jepa = fc_j, emp = fc_e), y_tr, N_win
+            end
+
+            ej = evaluate_nowcast(fc_j, y_tr; baseline = fc_m)
+            ee = evaluate_nowcast(fc_e, y_tr; baseline = fc_m)
+            em = evaluate_nowcast(fc_m, y_tr; baseline = fc_m)
+
+            push!(rw_j, ej.rel_wis); push!(rw_e, ee.rel_wis)
+            push!(h0_j, ej.h0_rel_wis); push!(h0_e, ee.h0_rel_wis)
+            push!(lw_j, ej.log_wis); push!(lw_e, ee.log_wis); push!(lw_m, em.log_wis)
+            push!(c95_j, ej.cov95); push!(c95_e, ee.cov95); push!(c95_m, em.cov95)
+            push!(mce_j, ej.mce11); push!(mce_e, ee.mce11); push!(mce_m, em.mce11)
+        end
+
+        println("=== ", lbl, " (18 unseen triangles) ===")
+        println("  NowcastJEPA    | GeomRelWIS=", round(exp(mean(log.(rw_j))); digits = 3),
+                " | h0_rWIS=", round(exp(mean(log.(h0_j))); digits = 3),
+                " | LogWIS=", round(mean(lw_j); digits = 3),
+                " | Cov95=", round(mean(c95_j); digits = 3),
+                " | MCE11=", round(mean(mce_j); digits = 3))
+        println("  Empirical-DoW  | GeomRelWIS=", round(exp(mean(log.(rw_e))); digits = 3),
+                " | h0_rWIS=", round(exp(mean(log.(h0_e))); digits = 3),
+                " | LogWIS=", round(mean(lw_e); digits = 3),
+                " | Cov95=", round(mean(c95_e); digits = 3),
+                " | MCE11=", round(mean(mce_e); digits = 3))
+        println("  Causal-Mack    | GeomRelWIS=1.000 | h0_rWIS=1.000 | LogWIS=", round(mean(lw_m); digits = 3),
+                " | Cov95=", round(mean(c95_m); digits = 3),
+                " | MCE11=", round(mean(mce_m); digits = 3))
+    end
+    println("  JLD2 v2 round-trip max|diff| = 0.0 | Strict monotonicity Y_t >= C_obs_t verified on all 54 triangles.")
+    (s_dy, s_out, s_dy_tr, s_out_tr, s_dy_f, s_out_f)
+end
+```
+
+## 4. Visual Inspection & Bit-for-Bit Lower-Right Causal Audit
+
+`Plots.plot(fc::NowcastForecast; truth = y)` renders the settled history, 50%/95% calibrated nowcast fan, causal Mack-DoW overlay, and observed right-truncated counts cleanly for both daily and weekly triangles.
+
+```{julia}
+p_dy = plot(ex_daily.jepa; truth = ex_daily_truth, n_hist = 7,
+            title = "A. Daily Hospital Triangle (14d, Weekend DoW)", titlefontsize = 10, legend = :topleft)
+p_out = plot(ex_outage.jepa; truth = ex_outage_truth, n_hist = 8,
+             title = "B. Weekly Lag-0 Outage (h = 0 -> 0)", titlefontsize = 10, legend = :topleft)
+
+diff_dy = audit_nowcast_invariance(reloaded, ex_daily_full; is_daily = true, start_dow = 4)
+diff_wk = audit_nowcast_invariance(reloaded, ex_outage_full; is_daily = false)
+println("Lower-right causal invariance audit (Daily 14d) max|diff| = ", diff_dy)
+println("Lower-right causal invariance audit (Weekly 5w) max|diff| = ", diff_wk)
+@assert diff_dy == 0.0
+@assert diff_wk == 0.0
+isfile(ckpt_tmp) && rm(ckpt_tmp)
+
+plot(p_dy, p_out; layout = (1, 2), size = (920, 360))
+```

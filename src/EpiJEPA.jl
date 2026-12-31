@@ -31,6 +31,7 @@ include("plotting.jl")
 include("action_sim.jl")
 include("action_models.jl")
 include("long_horizon.jl")
+include("nowcast.jl")
 
 export CTX_LEN, HORIZONS, N_HORIZONS, N_UNI_FEATS, N_DYN_STATS, N_PROMPT_DIM, N_EXPERTS,
        TREE_K, TREE_LEVELS, TREE_PARENTS, QL_23, REGIME_NAMES,
@@ -65,6 +66,20 @@ export CTX_LEN, HORIZONS, N_HORIZONS, N_UNI_FEATS, N_DYN_STATS, N_PROMPT_DIM, N_
        SeasonalFourierPredictor, MultiModalSeasonalJEPA, StreamGatedPeakReadout,
        forward_long_readout, long_horizon_elbo_loss, long_horizon_proper_loss,
        fit_long_horizon_epijepa, forecast_long_horizon, baseline_seasonal_climatology,
-       evaluate_long_horizon, audit_long_horizon_causality
+       evaluate_long_horizon, audit_long_horizon_causality,
+       T_CTX_NC, D_MAX_NC, T_NOW_WIN, N_CELL_FEATS, N_ROW_FEATS,
+       AbstractDynamicsPrior, WavePlateauPrior, SeasonalSIRSPrior, StochasticTSIRPrior,
+       EndemicBurstPrior, RegimeShiftPrior, CustomDynamicsPrior, default_dynamics_priors,
+       AbstractReportingPrior, CompositionalReportingPrior,
+       ReportingTriangle2D, NowcastDataset, NowcastConfig, NowcastJEPAModel,
+       NowcastForecast, NowcastScoreSummary,
+       sample_incidence, apply_reporting_prior, compute_causal_triangle_mack,
+       build_nowcast_features, simulate_nowcast_dataset,
+       AxialTriangleBlockLux, NowcastJEPA, NowcastReadout,
+       encode_nowcast_context, encode_nowcast_and_prior,
+       modulate_nowcast_window, modulate_nowcast_paths, forward_nowcast_readout,
+       nowcast_elbo_loss, nowcast_proper_loss,
+       fit_nowcast_jepa, nowcast, audit_nowcast_invariance,
+       baseline_mack_nowcast, baseline_empirical_dow_nowcast, evaluate_nowcast
 
 end # module EpiJEPA

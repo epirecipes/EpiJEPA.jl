@@ -529,4 +529,88 @@ using EpiJEPA
             @test maximum(abs.(fc_te.samples .- fc2.samples)) == 0.0
         end
     end
+
+    @testset "8. Compositional Universal NowcastJEPA" begin
+        rng = MersenneTwister(808)
+
+        # 8a. Swappable AbstractDynamicsPrior + CustomDynamicsPrior plug-in
+        custom_sir = CustomDynamicsPrior() do r, T, sc, is_d
+            Float64[max(1.0, sc * (1.0 + 0.4 * sin(2pi * t / (is_d ? 40.0 : 12.0)))) for t in 1:T]
+        end
+        priors = vcat(default_dynamics_priors(), AbstractDynamicsPrior[custom_sir])
+        for dp in priors
+            y_wk = sample_incidence(dp, rng, 36, 150.0, false)
+            y_dy = sample_incidence(dp, rng, 36, 150.0, true)
+            @test length(y_wk) == 36 && all(x -> isfinite(x) && x >= 0.0, y_wk)
+            @test length(y_dy) == 36 && all(x -> isfinite(x) && x >= 0.0, y_dy)
+        end
+
+        # 8b. CompositionalReportingPrior + ReportingTriangle2D strict causality
+        rep = CompositionalReportingPrior()
+        y_ex = sample_incidence(SeasonalSIRSPrior(), rng, 36, 300.0, true)
+        N_full, meta = apply_reporting_prior(rep, rng, y_ex, 14; is_daily = true, start_dow = 2)
+        @test size(N_full) == (36, 14) && all(x -> isfinite(x) && x >= 0.0, N_full)
+        @test isapprox(vec(sum(N_full; dims = 2)), meta.y_settled; atol = 1e-6)
+
+        N_win = N_full[(end - T_CTX_NC + 1):end, :]
+        tri = ReportingTriangle2D(N_win; is_daily = true, start_dow = 6, location = "TestHosp")
+        for t in 1:T_CTX_NC, d in 1:14
+            t + d - 1 > T_CTX_NC && @test tri.n_obs[t, d] == 0.0
+        end
+        f_nc = build_nowcast_features(tri; include_diag = false)
+        @test size(f_nc.x_cell) == (N_CELL_FEATS, D_MAX_NC, T_CTX_NC)
+        @test size(f_nc.x_row) == (N_ROW_FEATS, T_CTX_NC)
+        @test all(isfinite, f_nc.x_cell) && all(isfinite, f_nc.x_row) && isfinite(f_nc.log_anchor)
+
+        # 8c. Compositional dataset + two-stage pure-JEPA training + monotonic nowcasting + baselines
+        ds_nc = simulate_nowcast_dataset(24; dynamics_priors = priors, reporting_prior = rep, seed = 809)
+        @test size(ds_nc.x_cell) == (N_CELL_FEATS, D_MAX_NC, T_CTX_NC, 24)
+        @test all(isfinite, ds_nc.x_cell) && all(isfinite, ds_nc.y_tfeats)
+
+        nc_cfg = NowcastConfig(
+            d_cell = 16, d_model = 24, d_latent_u = 6, n_heads = 2, hidden_readout = 24,
+            pretrain_epochs = 2, head_epochs = 2, batch_size = 8, head_batch_size = 8,
+            n_train_paths = 6, include_diag = false, verbose = false, seed = 810,
+        )
+        nc_model = fit_nowcast_jepa(ds_nc; config = nc_cfg)
+        @test length(nc_model.history["backbone_loss"]) == 2 && all(isfinite, nc_model.history["backbone_loss"])
+        @test length(nc_model.history["readout_loss"]) == 2 && all(isfinite, nc_model.history["readout_loss"])
+
+        # Monotonicity guarantee (Y_t >= C_obs_t) on BOTH daily (d_act=14) and weekly (d_act=5) triangles
+        fc_dy = nowcast(nc_model, tri; n_samples = 24, seed = 11)
+        @test size(fc_dy.samples) == (24, 13) && all(isfinite, fc_dy.samples)
+        for j in 1:13
+            @test all(fc_dy.samples[:, j] .>= fc_dy.observed_trunc[j] - 1e-8)
+        end
+
+        N_wk, meta_wk = apply_reporting_prior(rep, rng, sample_incidence(WavePlateauPrior(), rng, 32, 200.0, false), 5; is_daily = false)
+        tri_wk = ReportingTriangle2D(N_wk; is_daily = false, location = "TestWk")
+        fc_wk = nowcast(nc_model, tri_wk; n_samples = 25, seed = 12)  # odd n_samples check
+        @test size(fc_wk.samples) == (25, 4) && all(isfinite, fc_wk.samples)
+        for j in 1:4
+            @test all(fc_wk.samples[:, j] .>= fc_wk.observed_trunc[j] - 1e-8)
+        end
+
+        # Causal baselines & proper scoring
+        fc_mk = baseline_mack_nowcast(tri_wk; n_samples = 25, seed = 12)
+        fc_em = baseline_empirical_dow_nowcast(tri_wk; n_samples = 25, seed = 12)
+        sc_nc = evaluate_nowcast(fc_wk, meta_wk.y_settled[(end - 3):end]; baseline = fc_mk)
+        sc_em = evaluate_nowcast(fc_em, meta_wk.y_settled[(end - 3):end]; baseline = fc_mk)
+        @test isfinite(sc_nc.wis) && isfinite(sc_nc.rel_wis) && isfinite(sc_nc.log_wis) && isfinite(sc_nc.energy_score_log)
+        @test 0.0 <= sc_nc.cov95 <= 1.0 && 0.0 <= sc_nc.mce11 <= 1.0 && isfinite(sc_em.rel_wis)
+
+        # Bit-for-bit lower-right future-cell causal invariance audit
+        @test audit_nowcast_invariance(nc_model, N_win; is_daily = true, start_dow = 6) == 0.0
+        @test audit_nowcast_invariance(nc_model, N_wk; is_daily = false) == 0.0
+
+        # Portable schema_version = 2 JLD2 round-trip
+        mktempdir() do tmp
+            ck = joinpath(tmp, "test_nowcast_jepa.jld2")
+            save_model(ck, nc_model)
+            loaded = load_model(ck)
+            @test loaded isa NowcastJEPAModel
+            fc_wk2 = nowcast(loaded, tri_wk; n_samples = 25, seed = 12)
+            @test maximum(abs.(fc_wk.samples .- fc_wk2.samples)) == 0.0
+        end
+    end
 end
