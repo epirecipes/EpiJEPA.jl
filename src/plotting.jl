@@ -88,3 +88,73 @@ end
         end
     end
 end
+
+@recipe function f(fc::LongHorizonForecast; location = 1, truth = nothing, show_climatology = true)
+    hs = fc.horizons
+    samp = @view fc.samples[:, :, location]
+    q025 = Float64[quantile(view(samp, :, j), 0.025) for j in eachindex(hs)]
+    q25  = Float64[quantile(view(samp, :, j), 0.25)  for j in eachindex(hs)]
+    q50  = Float64[quantile(view(samp, :, j), 0.50)  for j in eachindex(hs)]
+    q75  = Float64[quantile(view(samp, :, j), 0.75)  for j in eachindex(hs)]
+    q975 = Float64[quantile(view(samp, :, j), 0.975) for j in eachindex(hs)]
+
+    t_hist = collect((-length(hs) + 1):0)
+
+    xlabel --> "Weeks Relative to Forecast Origin"
+    ylabel --> "Weekly Count"
+    title  --> "Long-Horizon Seasonal JEPA — $(fc.locations[location])"
+    legend --> :topleft
+
+    # Trailing 26-week observed history
+    @series begin
+        seriestype := :path
+        linewidth := 1.8
+        seriescolor := :gray35
+        label := "Observed History (26w)"
+        t_hist, Float64.(fc.history_26w[:, location])
+    end
+
+    # 95% interval ribbon
+    @series begin
+        seriestype := :path
+        ribbon := (q50 .- q025, q975 .- q50)
+        fillalpha := 0.18
+        linealpha := 0.0
+        seriescolor := :steelblue
+        label := "95% PI"
+        hs, q50
+    end
+
+    # 50% interval ribbon + median line
+    @series begin
+        seriestype := :path
+        ribbon := (q50 .- q25, q75 .- q50)
+        fillalpha := 0.38
+        linewidth := 2.3
+        seriescolor := :steelblue
+        label := "Median & 50% PI"
+        hs, q50
+    end
+
+    if show_climatology
+        @series begin
+            seriestype := :path
+            linewidth := 1.7
+            linestyle := :dashdot
+            seriescolor := :forestgreen
+            label := "Level-Anchored Climatology"
+            hs, Float64.(fc.base_clim[:, location])
+        end
+    end
+
+    if !isnothing(truth)
+        @series begin
+            seriestype := :path
+            linewidth := 2.2
+            linestyle := :solid
+            seriescolor := :black
+            label := "Realized Future (26w)"
+            hs, Float64.(truth)
+        end
+    end
+end

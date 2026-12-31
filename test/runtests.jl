@@ -366,4 +366,138 @@ using EpiJEPA
             @test maximum(abs.(cfc.samples .- cfc2.samples)) == 0.0
         end
     end
+
+    @testset "7. Long-Horizon (104w -> 26w) Multi-Stream Seasonal JEPA" begin
+        # 7a. Multi-scale causal featurizer (full multi-stream, cases-only, short-context padding)
+        rng = MersenneTwister(401)
+        cases_120 = zeros(Float64, 4, 120)
+        ww_120 = fill(NaN, 4, 120)
+        var_120 = fill(NaN, 4, 120)
+        woy_120 = Float64[mod(t - 1, 52) for t in 1:120]
+        for k in 1:4, t in 1:120
+            cases_120[k, t] = round(250.0 * (1.0 + 0.6 * cos(2pi * t / 52.1775)) + 15.0 * k)
+            t % 5 != 0 && (ww_120[k, t] = 3.5 * cases_120[k, t] + 10.0)
+            t % 4 != 0 && (var_120[k, t] = 1.0 / (1.0 + exp(-0.15 * (t - 105))))
+        end
+        xt_all, la_all, fw_all = build_multiscale_features(
+            cases_120; week_of_year = woy_120, wastewater = ww_120, variant = var_120, root_idx = 1
+        )
+        @test size(xt_all) == (N_MS_FEATS, N_MS_TOKENS, 4)
+        @test size(la_all) == (4,) && size(fw_all) == (H_LONG,)
+        @test all(isfinite, xt_all) && all(isfinite, la_all)
+        @test all(xt_all[19, 1:N_COARSE, :] .== 0.0f0) && all(xt_all[19, (N_COARSE + 1):end, :] .== 1.0f0)
+        @test xt_all[22, end, 1] == 1.0f0 && all(xt_all[22, end, 2:4] .== 0.0f0)
+
+        xt_cases, _, fw_nocal = build_multiscale_features(cases_120[:, 1:60]; root_idx = 1)
+        @test size(xt_cases) == (N_MS_FEATS, N_MS_TOKENS, 4)
+        @test all(xt_cases[9:14, :, :] .== 0.0f0) && all(fw_nocal .== -1.0f0)
+
+        # 7b. Strictly causal Level-Anchored Climatology mean & volatility ramp
+        mu_cl, sig_cl = compute_causal_seasonal_base_and_spread(cases_120[:, 1:CTX_LONG])
+        @test size(mu_cl) == (H_LONG, 4) && size(sig_cl) == (H_LONG, 4)
+        @test all(isfinite, mu_cl) && all(s -> 0.05f0 <= s <= 1.30f0, sig_cl)
+
+        # 7c. Multi-year multi-stream simulator (stream-aligned train & 5-view paired test)
+        ds_tr = simulate_long_horizon_dataset(; n_trees = 4, seed = 402, stream_aligned = true, modality_dropout = true)
+        @test size(ds_tr.x_tok) == (N_MS_FEATS, N_MS_TOKENS, K_LONG, 4)
+        @test size(ds_tr.y_fut) == (H_LONG, K_LONG, 4)
+        @test size(ds_tr.cases_ctx) == (K_LONG, CTX_LONG, 4)
+        @test all(y -> y >= 0.0f0 && y == floor(y), ds_tr.y_fut)
+        @test isempty(ds_tr.views)
+
+        ds_te = simulate_long_horizon_dataset(; n_trees = 4, seed = 403, modality_dropout = false)
+        for v in MODALITY_VIEWS
+            @test haskey(ds_te.views, v) && size(ds_te.views[v]) == size(ds_te.x_tok)
+        end
+        @test all(ds_te.views[:cases_only][9:14, :, :, :] .== 0.0f0)
+        @test all(ds_te.views[:ww_outage][11, (N_MS_TOKENS - 3):N_MS_TOKENS, :, :] .== 0.0f0)
+
+        # 7d. Zero-initialized StreamGatedPeakReadout exact climatology identity + Zygote gradients
+        bb = MultiModalSeasonalJEPA(; d_model = 16, d_latent_u = 8, n_heads = 2)
+        ro = StreamGatedPeakReadout(; d_model = 16, hidden = 24, stream_gated = true)
+        ps_bb = ComponentArray(LuxCore.initialparameters(rng, bb))
+        st_bb = LuxCore.initialstates(rng, bb)
+        ps_ro = ComponentArray(LuxCore.initialparameters(rng, ro))
+        st_ro = LuxCore.initialstates(rng, ro)
+
+        xb = ds_tr.x_tok[:, :, :, 1:2]
+        fwb = ds_tr.future_woy[:, 1:2]
+        ytb = ds_tr.y_tfeats[:, :, :, 1:2]
+        eps_u = randn(rng, Float32, 8, K_LONG * 2)
+        noise = randn(rng, Float32, N_MS_FEATS, N_MS_TOKENS, K_LONG * 2)
+        (lv_bb, _), back_bb = Zygote.pullback(p -> long_horizon_elbo_loss(bb, xb, fwb, ytb, eps_u, noise, p, st_bb), ps_bb)
+        @test isfinite(lv_bb) && lv_bb > 0.0f0
+        @test all(isfinite, first(back_bb((1.0f0, nothing))))
+
+        zc, zb, mup, lvp, ff, _ = encode_and_prior(bb, xb, fwb, ps_bb, LuxCore.testmode(st_bb))
+        hp, _ = modulate_latents_paths(bb, zb, reshape(mup, 8, 1, K_LONG * 2), ps_bb, LuxCore.testmode(st_bb))
+        cl_b, sg_b = compute_causal_seasonal_base_and_spread(ds_tr.cases_ctx[:, :, 1:2])
+        cl_2d = reshape(cl_b, H_LONG, K_LONG * 2)
+        sg_2d = reshape(sg_b, H_LONG, K_LONG * 2)
+        xf = reshape(xb, N_MS_FEATS, N_MS_TOKENS, K_LONG * 2)
+        anc_v = vec(ds_tr.log_anchor[:, 1:2])
+        dmu0, sig0, msh0, _ = forward_long_readout(ro, zc, hp, xf, anc_v, ff, ps_ro, st_ro; base_clim_log = cl_2d, base_sig_h = sg_2d)
+        @test maximum(abs.(msh0)) == 0.0f0
+        @test maximum(abs.(dropdims(sig0; dims = 2) .- clamp.(sg_2d, 0.03f0, 1.80f0))) < 1e-6
+
+        z_raw = randn(rng, Float32, H_LONG, 4, K_LONG * 2)
+        hp4, _ = modulate_latents_paths(bb, zb, randn(rng, Float32, 8, 4, K_LONG * 2), ps_bb, LuxCore.testmode(st_bb))
+        is_r = vec(xf[22, end, :])
+        hv = zeros(Float32, K_LONG * 2)
+        yfb = reshape(ds_tr.y_fut[:, :, 1:2], H_LONG, K_LONG * 2)
+        (lv_ro, _), back_ro = Zygote.pullback(ps_ro) do p
+            dmu, sig, msh, st_r = forward_long_readout(ro, zc, hp4, xf, anc_v, ff, p, st_ro; base_clim_log = cl_2d, base_sig_h = sg_2d)
+            l = long_horizon_proper_loss(ro, dmu, sig, msh, yfb, anc_v, is_r, hv, z_raw, p)
+            return l, st_r
+        end
+        @test isfinite(lv_ro) && lv_ro > 0.0f0
+        @test all(isfinite, first(back_ro((1.0f0, nothing))))
+
+        # 7e. End-to-end mini-train (:stream_gated_jepa, :ungated_residual_jepa, :direct_stream_gated)
+        sg_model = nothing
+        for mode in (:stream_gated_jepa, :ungated_residual_jepa, :direct_stream_gated)
+            lcfg = LongHorizonConfig(
+                mode = mode, d_model = 16, d_latent_u = 8, n_heads = 2, hidden_readout = 24,
+                pretrain_epochs = 2, head_epochs = 2, tree_batch_size = 2, head_batch_size = 16,
+                n_train_paths = 4, seed = 42, verbose = false,
+            )
+            lm = fit_long_horizon_epijepa(ds_tr, lcfg)
+            @test all(isfinite, lm.history["readout_loss"])
+            if mode === :direct_stream_gated
+                @test isempty(lm.history["backbone_loss"]) && length(lm.history["readout_loss"]) == 4
+            else
+                @test length(lm.history["backbone_loss"]) == 2 && length(lm.history["readout_loss"]) == 2
+            end
+            fc_t = forecast_long_horizon(lm, ds_te, 1; view = :all_streams, n_samples = 16, seed = 9)
+            @test size(fc_t.samples) == (16, H_LONG, K_LONG) && all(isfinite, fc_t.samples)
+            mode === :stream_gated_jepa && (sg_model = lm)
+        end
+
+        # 7f. Cases-only K=1 & odd n_samples, Seasonal Climatology, scoring, causal audit & v2 JLD2 round-trip
+        fc_k1 = forecast_long_horizon(sg_model, cases_120[1:1, 1:CTX_LONG]; week_of_year = woy_120[1:CTX_LONG], n_samples = 5, seed = 11)
+        @test size(fc_k1.samples) == (5, H_LONG, 1) && all(isfinite, fc_k1.samples)
+
+        fc_te = forecast_long_horizon(sg_model, ds_te, 1; view = :cases_only, n_samples = 24, seed = 12)
+        fc_cl = baseline_seasonal_climatology(ds_te.cases_ctx[:, :, 1]; n_samples = 24, seed = 12)
+        sc_lh = evaluate_long_horizon(fc_te, Float64.(ds_te.y_fut[:, :, 1]); baseline = fc_cl)
+        @test sc_lh.n_scored == H_LONG * K_LONG && isfinite(sc_lh.wis_all) && isfinite(sc_lh.rel_wis_all) && isfinite(sc_lh.peak_height_log_mae)
+        @test length(sc_lh.log_wis_by_h) == H_LONG
+
+        # Non-tautological future-data perturbation audit across all 3 streams
+        max_lh_diff = audit_long_horizon_causality(
+            sg_model, cases_120;
+            week_of_year = woy_120, wastewater = ww_120, variant = var_120,
+            origin_t = CTX_LONG, n_samples = 16, seed = 7,
+        )
+        @test max_lh_diff == 0.0
+
+        mktempdir() do tmp
+            ck = joinpath(tmp, "test_long_horizon_epijepa.jld2")
+            save_model(ck, sg_model)
+            loaded = load_model(ck)
+            @test loaded isa LongHorizonJEPAModel
+            fc2 = forecast_long_horizon(loaded, ds_te, 1; view = :cases_only, n_samples = 24, seed = 12)
+            @test maximum(abs.(fc_te.samples .- fc2.samples)) == 0.0
+        end
+    end
 end

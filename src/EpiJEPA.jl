@@ -30,13 +30,17 @@ include("io.jl")
 include("plotting.jl")
 include("action_sim.jl")
 include("action_models.jl")
+include("long_horizon.jl")
 
 export CTX_LEN, HORIZONS, N_HORIZONS, N_UNI_FEATS, N_DYN_STATS, N_PROMPT_DIM, N_EXPERTS,
        TREE_K, TREE_LEVELS, TREE_PARENTS, QL_23, REGIME_NAMES,
        ACT_DIM, DYN_CH_IDXS, STATIC_DIM, ACTION_PLANS_TRAIN, ACTION_PLANS_TEST, DISRUPTION_NAMES,
+       CTX_LONG, H_LONG, N_COARSE, N_FINE, N_MS_TOKENS, K_LONG, N_MS_FEATS,
+       LONG_HORIZONS, LONG_REGIME_NAMES, MODALITY_VIEWS,
        SurveillanceTriangle, UniversalFeatures, SyntheticDataset, TrainingConfig,
        JEPAModel, TrajectoryForecast, ProperScoreSummary,
        ActionSyntheticDataset, ActionConfig, ActionJEPAModel, CounterfactualForecast, CounterfactualScoreSummary,
+       LongHorizonDataset, LongHorizonConfig, LongHorizonJEPAModel, LongHorizonForecast, LongHorizonScoreSummary,
        compute_causal_mack_and_anchor, compute_settled_dyn_stats, make_prompt_matrix,
        build_universal_features,
        simulate_multipathogen_dataset,
@@ -55,6 +59,12 @@ export CTX_LEN, HORIZONS, N_HORIZONS, N_UNI_FEATS, N_DYN_STATS, N_PROMPT_DIM, N_
        AdaLNARPredictor, ActionEpiJEPA, ScaleEquivariantActionReadout,
        compute_misspecified_renewal_base, forward_action_readout,
        action_elbo_loss, counterfactual_proper_loss,
-       fit_action_epijepa, forecast_counterfactuals, evaluate_counterfactuals
+       fit_action_epijepa, forecast_counterfactuals, evaluate_counterfactuals,
+       build_multiscale_features, compute_causal_seasonal_base, compute_causal_seasonal_base_and_spread,
+       simulate_long_horizon_dataset,
+       SeasonalFourierPredictor, MultiModalSeasonalJEPA, StreamGatedPeakReadout,
+       forward_long_readout, long_horizon_elbo_loss, long_horizon_proper_loss,
+       fit_long_horizon_epijepa, forecast_long_horizon, baseline_seasonal_climatology,
+       evaluate_long_horizon, audit_long_horizon_causality
 
 end # module EpiJEPA

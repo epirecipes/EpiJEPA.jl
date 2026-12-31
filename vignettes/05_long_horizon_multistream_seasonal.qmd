@@ -1,0 +1,232 @@
+---
+title: "05. Long-Horizon (104w → 26w) Multi-Stream Seasonal JEPA"
+subtitle: "Multi-Scale Fourier World Models, Asynchronous Biomarker Fusion & Closing the Shock-Prior Tax"
+author: "Simon D. W. Frost"
+format: html
+---
+
+## Overview
+
+Short-horizon (`16w → 4w`) epidemic models track immediate growth and reporting delays, but public health planning for seasonal respiratory pathogens, biennial childhood outbreaks, and immune-escape variants also demands **6-month (`26w`) seasonal wave forecasts**—including peak height, peak timing, and multi-stream early warning from leading wastewater and genomic surveillance.
+
+Extending Epi-JEPA to `104w → 26w` surfaces two key architectural and statistical principles implemented in `EpiJEPA.jl`:
+
+1. **Multi-Scale Context Compression + Direct Fourier Cross-Attention (`MultiModalSeasonalJEPA`, `SeasonalFourierPredictor`):** Compresses 2 full years (`104` weeks) of multi-stream history into `24` structured tokens (`12` coarse 8-week seasonal blocks covering weeks `-104..-9` + `12` fine 1-week tokens covering weeks `-12..-1`), applies cross-location spatial attention, and queries all `26` future weeks in parallel via annual/semi-annual Fourier horizon embeddings—avoiding 26-step autoregressive error drift.
+2. **Closing the Long-Horizon Shock-Prior Tax (`StreamGatedPeakReadout` + Stream-Aligned Modality Dropout):** When an unconditioned synthetic training library contains frequent off-season `Variant-Wave` shocks and drops the genomic variant stream indiscriminately, a model deployed **cases-only** (`has_var = 0`) learns to hedge against an unseen off-season surge by inflating its upper prediction intervals. Pairing **stream-aligned dropout** (keeping genomic variant frequency observable on `Variant-Wave` trees while dropping wastewater randomly across all regimes for outage resilience) with a **zero-initialized, volatility-anchored residual readout** over strictly causal Level-Anchored Seasonal Climatology (`compute_causal_seasonal_base_and_spread`) eliminates that tax while retaining full multi-stream early warning when biomarkers are present.
+
+```{julia}
+using EpiJEPA
+using Plots
+using Random
+using Statistics
+
+gr()
+```
+
+## 1. Multi-Year (`104w → 26w`) Multi-Stream Datasets & Paired Modality Views
+
+`simulate_long_horizon_dataset` generates coherent 8-node (`1` national root + `7` regional nodes) multi-year trajectories across four regimes (`Annual Seasonal`, `Biennial Cycle`, `Variant Wave`, and `Endemic / Drift`) with three asynchronous surveillance streams:
+
+- **Stream 1 (`cases`):** Weekly clinical counts (exact inverse-CDF Negative Binomial across `50..50,000` national cases/wk).
+- **Stream 2 (`wastewater`):** Leading environmental biomarker (`1–3w` ahead of clinical incidence, unknown location-specific gain, multiplicative noise, and 10% random missingness).
+- **Stream 3 (`variant`):** Genomic sequencing frequency `p_var(t) ∈ [0, 1]` (Binomial sequencing noise + 12% missingness) providing early warning before immune-escape clinical resurgence.
+
+```{julia}
+ds_aligned   = simulate_long_horizon_dataset(; n_trees = 24, seed = 2026, stream_aligned = true,  modality_dropout = true)
+ds_unaligned = simulate_long_horizon_dataset(; n_trees = 24, seed = 2026, stream_aligned = false, modality_dropout = true)
+ds_test      = simulate_long_horizon_dataset(; n_trees = 12, seed = 8888, modality_dropout = false)
+
+println("Multi-scale token tensor : ", size(ds_aligned.x_tok), "  (22 feats, 24 tokens, 8 nodes, trees)")
+println("Future target tensor     : ", size(ds_aligned.y_fut), "  (26 weeks, 8 nodes, trees)")
+println("Paired evaluation views  : ", collect(keys(ds_test.views)))
+println("Test regime counts       : ", [(LONG_REGIME_NAMES[r], count(==(r), ds_test.regimes)) for r in 1:4])
+```
+
+## 2. Fitting `StreamGated-Residual-JEPA` vs Matched Controls
+
+We train three models on identical computational budgets (scaled down for rapid vignette execution; full benchmarks use `n_trees = 280`, `d_model = 64`, `pretrain_epochs = 14`, `head_epochs = 16`):
+
+- `:stream_gated_jepa`: Two-stage `MultiModalSeasonalJEPA` + volatility-anchored zero-initialized `StreamGatedPeakReadout` trained on `ds_aligned`.
+- `:direct_stream_gated`: Identical architecture and stream-aligned data trained end-to-end on the 26-week proper loss (0 JEPA pretraining / 0 `ScaleBalancedSACReg`).
+- `:ungated_residual_jepa`: Exp 22 ablation trained on `ds_unaligned` without volatility-anchored spread or `no_var` residual shrinkage.
+
+```{julia}
+base_kw = (
+    d_model = 24,
+    d_latent_u = 8,
+    n_heads = 4,
+    hidden_readout = 32,
+    pretrain_epochs = 4,
+    head_epochs = 6,
+    tree_batch_size = 8,
+    head_batch_size = 64,
+    n_train_paths = 6,
+    seed = 42,
+    verbose = false,
+)
+
+m_sg_jepa   = fit_long_horizon_epijepa(ds_aligned,   LongHorizonConfig(; mode = :stream_gated_jepa,     base_kw...))
+m_sg_direct = fit_long_horizon_epijepa(ds_aligned,   LongHorizonConfig(; mode = :direct_stream_gated,   base_kw...))
+m_ungated   = fit_long_horizon_epijepa(ds_unaligned, LongHorizonConfig(; mode = :ungated_residual_jepa, base_kw...))
+
+p_tr = plot(
+    plot(m_sg_jepa.history["backbone_loss"]; lw = 2.2, label = "StreamGated-JEPA", xlabel = "Epoch", ylabel = "Stage 1 ELBO + SACReg", title = "World-Model Pretraining"),
+    plot(m_sg_jepa.history["readout_loss"];  lw = 2.2, label = "StreamGated-JEPA", xlabel = "Epoch", ylabel = "Stage 2 26w Proper Loss", title = "Peak-Aware Trajectory Readout");
+    layout = (1, 2), size = (780, 290),
+)
+plot!(p_tr[1], m_ungated.history["backbone_loss"]; lw = 2.0, ls = :dash, label = "UnGated-Res-JEPA")
+plot!(p_tr[2], m_ungated.history["readout_loss"];  lw = 2.0, ls = :dash, label = "UnGated-Res-JEPA")
+plot!(p_tr[2], m_sg_direct.history["readout_loss"]; lw = 2.0, ls = :dot, color = :darkorange, label = "Direct-E2E (10 ep)")
+p_tr
+```
+
+## 3. 26-Week Horizon Decay & Cases-Only Stability vs Level-Anchored Climatology
+
+We evaluate all three models alongside strictly causal Level-Anchored 2-Year Seasonal Climatology (`baseline_seasonal_climatology`) across all `12 × 8 = 96` test series, checking both the full multi-stream `:all_streams` view and the zero-shot `:cases_only` view (mirroring real-world deployment on historical panels like Project Tycho where wastewater and genomic streams are absent).
+
+```{julia}
+function eval_dataset_view(model, ds::LongHorizonDataset; view::Symbol = :all_streams, n_samples::Int = 32, seed::Int = 700)
+    N_t = size(ds.y_fut, 3)
+    K = size(ds.y_fut, 2)
+    samp_all = zeros(Float64, n_samples, H_LONG, K * N_t)
+    truth_all = zeros(Float64, H_LONG, K * N_t)
+    for ti in 1:N_t
+        fc = forecast_long_horizon(model, ds, ti; view = view, n_samples = n_samples, seed = seed + ti * 13)
+        cols = ((ti - 1) * K + 1):(ti * K)
+        samp_all[:, :, cols] .= fc.samples
+        truth_all[:, cols] .= Float64.(ds.y_fut[:, :, ti])
+    end
+    return samp_all, truth_all
+end
+
+N_te = size(ds_test.y_fut, 3)
+clim_all = zeros(Float64, 32, H_LONG, K_LONG * N_te)
+truth_all = zeros(Float64, H_LONG, K_LONG * N_te)
+for ti in 1:N_te
+    fc_c = baseline_seasonal_climatology(ds_test.cases_ctx[:, :, ti]; n_samples = 32, seed = 500 + ti)
+    cols = ((ti - 1) * K_LONG + 1):(ti * K_LONG)
+    clim_all[:, :, cols] .= fc_c.samples
+    truth_all[:, cols] .= Float64.(ds_test.y_fut[:, :, ti])
+end
+
+s_sg_all, _ = eval_dataset_view(m_sg_jepa,   ds_test; view = :all_streams)
+s_di_all, _ = eval_dataset_view(m_sg_direct, ds_test; view = :all_streams)
+s_ug_all, _ = eval_dataset_view(m_ungated,   ds_test; view = :all_streams)
+s_sg_co,  _ = eval_dataset_view(m_sg_jepa,   ds_test; view = :cases_only)
+s_ug_co,  _ = eval_dataset_view(m_ungated,   ds_test; view = :cases_only)
+
+sc_clim = evaluate_long_horizon(clim_all, truth_all; baseline_samples = clim_all)
+sc_sg   = evaluate_long_horizon(s_sg_all, truth_all; baseline_samples = clim_all)
+sc_di   = evaluate_long_horizon(s_di_all, truth_all; baseline_samples = clim_all)
+sc_ug   = evaluate_long_horizon(s_ug_all, truth_all; baseline_samples = clim_all)
+sc_sg_c = evaluate_long_horizon(s_sg_co,  truth_all; baseline_samples = clim_all)
+sc_ug_c = evaluate_long_horizon(s_ug_co,  truth_all; baseline_samples = clim_all)
+
+println("Model (View)                      | 1-4w   5-12w  13-26w  All26  | LogWIS  Cov95 | PkH_MAE PkT_wk")
+println("-"^95)
+for (lbl, sc) in [
+    ("Level-Anchored Clim (cases)   ", sc_clim),
+    ("StreamGated-Res-JEPA (all)    ", sc_sg),
+    ("StreamGated-Direct-E2E (all)  ", sc_di),
+    ("UnGated-Res-JEPA (all)        ", sc_ug),
+    ("StreamGated-Res-JEPA (cases)  ", sc_sg_c),
+    ("UnGated-Res-JEPA (cases)      ", sc_ug_c),
+]
+    println(
+        lbl, " | ",
+        rpad(round(sc.rel_wis_short; digits = 3), 6), " ",
+        rpad(round(sc.rel_wis_mid; digits = 3), 6), " ",
+        rpad(round(sc.rel_wis_long; digits = 3), 7), " ",
+        rpad(round(sc.rel_wis_all; digits = 3), 6), " | ",
+        rpad(round(sc.log_wis_all; digits = 4), 7), " ",
+        rpad(round(sc.cov95; digits = 3), 5), " | ",
+        rpad(round(sc.peak_height_log_mae; digits = 4), 7), " ",
+        round(sc.peak_timing_mae_wks; digits = 2),
+    )
+end
+
+p_decay = plot(
+    1:H_LONG, sc_sg.log_wis_by_h;
+    lw = 2.6, color = :steelblue, label = "StreamGated-Res-JEPA (all streams)",
+    xlabel = "Forecast Horizon (weeks ahead)", ylabel = "Mean LogWIS (↓)",
+    title = "26-Week Horizon Error Curve (All Regimes)",
+    legend = :topleft, size = (740, 340),
+)
+plot!(p_decay, 1:H_LONG, sc_sg_c.log_wis_by_h; lw = 2.1, ls = :dash, color = :steelblue, label = "StreamGated-Res-JEPA (cases only)")
+plot!(p_decay, 1:H_LONG, sc_di.log_wis_by_h;   lw = 2.0, ls = :dash, color = :darkorange, label = "StreamGated-Direct-E2E (all)")
+plot!(p_decay, 1:H_LONG, sc_ug_c.log_wis_by_h; lw = 1.9, ls = :dot,  color = :orchid, label = "UnGated-Res-JEPA (cases only)")
+plot!(p_decay, 1:H_LONG, sc_clim.log_wis_by_h; lw = 2.0, ls = :dashdot, color = :forestgreen, label = "Level-Anchored Climatology")
+p_decay
+```
+
+## 4. Multi-Stream Fusion & Wastewater Sensor-Outage Resilience
+
+On the `Variant-Wave` subset (`regime == 3`), clinical cases alone barely show the oncoming immune-escape wave at the forecast origin. Evaluating the **exact same frozen `StreamGated-Residual-JEPA`** across all 5 paired modality views (`:cases_only`, `:cases_ww`, `:cases_var`, `:all_streams`, and `:ww_outage` where the last 4 weeks of wastewater sensors fail abruptly) isolates the marginal value of each leading stream without retraining.
+
+```{julia}
+var_trees = findall(==(3), ds_test.regimes)
+var_cols = Int[]
+for ti in var_trees
+    append!(var_cols, ((ti - 1) * K_LONG + 1):(ti * K_LONG))
+end
+
+view_labels = ["Cases\nOnly", "+Wastewater\n(1-3w lead)", "+Variant\n(Genomic)", "All 3\nStreams", "All 3 +\nWW Outage"]
+sg_var_lw = Float64[]
+di_var_lw = Float64[]
+for v in MODALITY_VIEWS
+    s_j, t_j = eval_dataset_view(m_sg_jepa,   ds_test; view = v)
+    s_d, _   = eval_dataset_view(m_sg_direct, ds_test; view = v)
+    push!(sg_var_lw, evaluate_long_horizon(s_j[:, :, var_cols], t_j[:, var_cols]).log_wis_all)
+    push!(di_var_lw, evaluate_long_horizon(s_d[:, :, var_cols], t_j[:, var_cols]).log_wis_all)
+end
+clim_var_lw = evaluate_long_horizon(clim_all[:, :, var_cols], truth_all[:, var_cols]).log_wis_all
+
+x_pos = collect(1:length(MODALITY_VIEWS))
+p_views = bar(
+    x_pos .- 0.18, sg_var_lw; bar_width = 0.34, color = :steelblue, label = "StreamGated-Res-JEPA",
+    xticks = (x_pos, view_labels), ylabel = "26-Week LogWIS on Variant-Wave (↓)",
+    title = "Paired Multi-Stream Ablation & Sudden Wastewater Outage",
+    legend = :topright, size = (740, 340),
+)
+bar!(p_views, x_pos .+ 0.18, di_var_lw; bar_width = 0.34, color = :darkorange, label = "StreamGated-Direct-E2E")
+hline!(p_views, [clim_var_lw]; lw = 2.0, ls = :dashdot, color = :forestgreen, label = "Level-Anchored Climatology")
+p_views
+```
+
+## 5. Six-Month Seasonal Fan Plot (`RecipesBase`), Causal Audit & v2 Checkpoint
+
+`LongHorizonForecast` ships with a built-in `RecipesBase` recipe displaying trailing 26-week observed history, calibrated 50%/95% prediction intervals, Level-Anchored Seasonal Climatology, and optional realized future truth. We finish by verifying zero future-data leakage across all three streams (`audit_long_horizon_causality == 0.0`) and portable `schema_version = 2` JLD2 serialization.
+
+```{julia}
+# Pick the Variant-Wave or highest-amplitude seasonal tree for visual inspection
+ex_ti = isempty(var_trees) ? 1 : first(var_trees)
+fc_ex = forecast_long_horizon(m_sg_jepa, ds_test, ex_ti; view = :all_streams, n_samples = 64, seed = 99)
+p_fan = plot(fc_ex; location = 1, truth = Float64.(ds_test.y_fut[:, 1, ex_ti]), size = (740, 350))
+p_fan
+```
+
+```{julia}
+# Non-tautological future-data perturbation audit across clinical cases, wastewater & variant streams
+cases_panel = hcat(Float64.(ds_test.cases_ctx[:, :, ex_ti]), Float64.(ds_test.y_fut[:, :, ex_ti])')
+woy_panel   = Float64[mod(t - 1, 52) for t in 1:size(cases_panel, 2)]
+ww_panel    = 2.5 .* cases_panel .+ 5.0
+var_panel   = fill(0.05, size(cases_panel)...)
+
+max_diff = audit_long_horizon_causality(
+    m_sg_jepa, cases_panel;
+    week_of_year = woy_panel, wastewater = ww_panel, variant = var_panel,
+    origin_t = CTX_LONG, n_samples = 32, seed = 7,
+)
+println("Causal perturbation audit max|diff| (all 3 streams perturbed +99,999 post-origin): ", max_diff)
+@assert max_diff == 0.0
+
+# Portable schema_version = 2 JLD2 checkpoint round-trip
+mktempdir() do tmp
+    ck = joinpath(tmp, "long_horizon_jepa.jld2")
+    save_model(ck, m_sg_jepa)
+    loaded = load_model(ck)
+    fc_reload = forecast_long_horizon(loaded, ds_test, ex_ti; view = :all_streams, n_samples = 64, seed = 99)
+    @assert maximum(abs.(fc_ex.samples .- fc_reload.samples)) == 0.0
+    println("JLD2 v2 checkpoint round-trip max|diff| = 0.0")
+end
+```

@@ -278,15 +278,15 @@ function _build_action_components(config::ActionConfig)
 end
 
 """
-    save_model(path::AbstractString, model::Union{JEPAModel, ActionJEPAModel})
+    save_model(path::AbstractString, model::Union{JEPAModel, ActionJEPAModel, LongHorizonJEPAModel})
 
-Serialize a fitted [`JEPAModel`](@ref) or [`ActionJEPAModel`](@ref) to a portable versioned
-(`schema_version = 2`) JLD2 checkpoint storing configuration, parameters, states, and history
-(reconstructing `Lux.jl` layer structs cleanly on load).
+Serialize a fitted [`JEPAModel`](@ref), [`ActionJEPAModel`](@ref), or [`LongHorizonJEPAModel`](@ref)
+to a portable versioned (`schema_version = 2`) JLD2 checkpoint storing configuration, parameters,
+states, and history (reconstructing `Lux.jl` layer structs cleanly on load).
 """
-function save_model(path::AbstractString, model::Union{JEPAModel, ActionJEPAModel})
+function save_model(path::AbstractString, model::Union{JEPAModel, ActionJEPAModel, LongHorizonJEPAModel})
     mkpath(dirname(abspath(path)))
-    mtype = model isa JEPAModel ? :jepa : :action_jepa
+    mtype = model isa JEPAModel ? :jepa : (model isa ActionJEPAModel ? :action_jepa : :long_horizon_jepa)
     jldsave(
         path;
         schema_version = 2,
@@ -302,10 +302,11 @@ function save_model(path::AbstractString, model::Union{JEPAModel, ActionJEPAMode
 end
 
 """
-    load_model(path::AbstractString) -> Union{JEPAModel, ActionJEPAModel}
+    load_model(path::AbstractString) -> Union{JEPAModel, ActionJEPAModel, LongHorizonJEPAModel}
 
-Load a serialized [`JEPAModel`](@ref) or [`ActionJEPAModel`](@ref) from a versioned JLD2 checkpoint
-(supports both portable `schema_version = 2` checkpoints and legacy `schema_version = 1` files).
+Load a serialized [`JEPAModel`](@ref), [`ActionJEPAModel`](@ref), or [`LongHorizonJEPAModel`](@ref)
+from a versioned JLD2 checkpoint (supports both portable `schema_version = 2` checkpoints and
+legacy `schema_version = 1` files).
 """
 function load_model(path::AbstractString)
     return jldopen(path, "r") do f
@@ -321,11 +322,14 @@ function load_model(path::AbstractString)
             elseif mtype === :action_jepa
                 bb, ro = _build_action_components(cfg)
                 return ActionJEPAModel(bb, ps_bb, st_bb, ro, ps_ro, st_ro, cfg, hist)
+            elseif mtype === :long_horizon_jepa
+                bb, ro = _build_long_horizon_components(cfg)
+                return LongHorizonJEPAModel(bb, ps_bb, st_bb, ro, ps_ro, st_ro, cfg, hist)
             else
                 throw(ArgumentError("Unsupported checkpoint model_type: $mtype"))
             end
         elseif haskey(f, "model")
-            return f["model"]::Union{JEPAModel, ActionJEPAModel}
+            return f["model"]::Union{JEPAModel, ActionJEPAModel, LongHorizonJEPAModel}
         else
             throw(ArgumentError("Unrecognized EpiJEPA checkpoint schema in $path"))
         end

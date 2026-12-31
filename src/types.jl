@@ -382,3 +382,145 @@ struct CounterfactualScoreSummary
     mean_eff_cov95::Float64
     by_plan::Dict{Symbol,NamedTuple}
 end
+
+# ==============================================================================
+# Long-Horizon (104w -> 26w) Multi-Stream Seasonal JEPA Constants & Structs
+# ==============================================================================
+const CTX_LONG = 104
+const H_LONG = 26
+const N_COARSE = 12
+const N_FINE = 12
+const N_MS_TOKENS = N_COARSE + N_FINE
+const K_LONG = 8
+const N_MS_FEATS = 22
+const LONG_HORIZONS = collect(1:H_LONG)
+const LONG_REGIME_NAMES = ("Annual Seasonal", "Biennial Cycle", "Variant Wave", "Endemic / Drift")
+const MODALITY_VIEWS = (:cases_only, :cases_ww, :cases_var, :all_streams, :ww_outage)
+
+"""
+    LongHorizonDataset
+
+Batch of `N` coherent 8-node (1 national + 7 regional) multi-year (`104w -> 26w`) multi-stream
+outbreak trees with clinical cases, leading wastewater (`1..3w` lead), and genomic variant
+surveillance streams.
+
+When generated with `modality_dropout = false`, `views` holds all 5 paired modality-ablated
+token tensors (`:cases_only`, `:cases_ww`, `:cases_var`, `:all_streams`, `:ww_outage`) sharing
+exact ground truth `y_fut` `(26, K, N)`.
+"""
+struct LongHorizonDataset
+    x_tok::Array{Float32,4}                  # (22, 24, K, N)
+    log_anchor::Matrix{Float32}              # (K, N)
+    future_woy::Matrix{Float32}              # (26, N)
+    y_fut::Array{Float32,3}                  # (26, K, N)
+    y_tfeats::Array{Float32,4}               # (4, 26, K, N)
+    cases_ctx::Array{Float32,3}              # (K, 104, N)
+    regimes::Vector{Int}                     # (N,) in 1..4
+    has_variant::Vector{Int}                 # (N,) in {0, 1}
+    views::Dict{Symbol,Array{Float32,4}}
+end
+
+"""
+    LongHorizonConfig(; kwargs...)
+
+Hyperparameters for training long-horizon (`104w -> 26w`) multi-stream seasonal world models via
+[`fit_long_horizon_epijepa`](@ref).
+
+Supported `mode` values:
+- `:stream_gated_jepa` (default): `MultiModalSeasonalJEPA` + volatility-anchored zero-initialized
+  [`StreamGatedPeakReadout`](@ref) with mild `no_var` residual shrinkage,
+- `:direct_stream_gated`: matched end-to-end architecture trained directly on the 26-week proper
+  loss without JEPA world-model pretraining or `ScaleBalancedSACReg`,
+- `:ungated_residual_jepa`: residual mean over climatology without volatility-anchored spread or
+  `no_var` shrinkage (demonstrates the shock-prior tax under unaligned variant dropout),
+- `:jepa_multimodal`: direct (non-residual) multi-modal seasonal JEPA readout,
+- `:jepa_cases_only`: modality ablation zeroing out wastewater and variant streams,
+- `:jepa_short_ctx`: context ablation masking out all 12 coarse 2-year seasonal tokens.
+"""
+Base.@kwdef struct LongHorizonConfig
+    mode::Symbol = :stream_gated_jepa
+    d_model::Int = 64
+    d_latent_u::Int = 16
+    n_heads::Int = 4
+    hidden_readout::Int = 96
+    pretrain_epochs::Int = 14
+    head_epochs::Int = 16
+    tree_batch_size::Int = 16
+    head_batch_size::Int = 96
+    n_train_paths::Int = 16
+    lr_backbone::Float32 = 1.5f-3
+    lr_readout::Float32 = 2.0f-3
+    weight_decay::Float32 = 1.0f-4
+    sacreg_weight::Float32 = 0.75f0
+    kl_beta::Float32 = 0.08f0
+    free_bits::Float32 = 0.10f0
+    probe_weight::Float32 = 0.20f0
+    shrink_weight::Float32 = 0.015f0
+    grad_clip::Float32 = 1.0f0
+    seed::Int = 42
+    verbose::Bool = true
+end
+
+"""
+    LongHorizonJEPAModel
+
+Trained long-horizon (`104w -> 26w`) multi-stream seasonal world model bundling the frozen
+`MultiModalSeasonalJEPA` backbone, calibrated 26-week trajectory/peak readout, config, and
+training loss history.
+"""
+struct LongHorizonJEPAModel{B,PB,SB,R,PR,SR}
+    backbone::B
+    ps_backbone::PB
+    st_backbone::SB
+    readout::R
+    ps_readout::PR
+    st_readout::SR
+    config::LongHorizonConfig
+    history::Dict{String,Vector{Float64}}
+end
+
+"""
+    LongHorizonForecast
+
+Probabilistic 26-week (6-month) seasonal count trajectories returned by
+[`forecast_long_horizon`](@ref) or [`baseline_seasonal_climatology`](@ref).
+
+# Fields
+- `locations::Vector{String}`: location names (`K`).
+- `horizons::Vector{Int}`: forecast horizons `1:26`.
+- `samples::Array{Float64,3}`: `(M, 26, K)` temporally coherent weekly count trajectories.
+- `embeddings::Matrix{Float32}`: `(D, K)` frozen context latent embeddings (empty for classical baselines).
+- `log_anchor::Vector{Float32}`: `(K,)` trailing log1p level anchor per location.
+- `base_clim::Matrix{Float64}`: `(26, K)` strictly causal level-anchored 2-year seasonal climatology median (count scale).
+- `history_26w::Matrix{Float64}`: `(26, K)` trailing 26 weeks of observed clinical cases.
+"""
+struct LongHorizonForecast
+    locations::Vector{String}
+    horizons::Vector{Int}
+    samples::Array{Float64,3}
+    embeddings::Matrix{Float32}
+    log_anchor::Vector{Float32}
+    base_clim::Matrix{Float64}
+    history_26w::Matrix{Float64}
+end
+
+"""
+    LongHorizonScoreSummary
+
+Multi-band (`1–4w`, `5–12w`, `13–26w`, `1–26w`) proper scoring and seasonal peak accuracy metrics
+returned by [`evaluate_long_horizon`](@ref).
+"""
+struct LongHorizonScoreSummary
+    n_scored::Int
+    wis_all::Float64
+    rel_wis_short::Float64
+    rel_wis_mid::Float64
+    rel_wis_long::Float64
+    rel_wis_all::Float64
+    log_wis_all::Float64
+    log_wis_by_h::Vector{Float64}
+    cov50::Float64
+    cov95::Float64
+    peak_height_log_mae::Float64
+    peak_timing_mae_wks::Float64
+end
