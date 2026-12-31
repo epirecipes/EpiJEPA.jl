@@ -1,6 +1,6 @@
 ---
 title: "01. Getting Started with EpiJEPA.jl"
-subtitle: "100% Synthetic Multi-Pathogen Pretraining, Probabilistic Fan Plots & Proper Scoring in Lux.jl"
+subtitle: "100% Synthetic Multi-Pathogen Pretraining, Zero-Shot Multi-Scale Forecasting & Proper Scoring in Lux.jl"
 author: "Simon D. W. Frost"
 format: html
 ---
@@ -11,12 +11,13 @@ format: html
 
 In this vignette we:
 1. Generate a 100% synthetic hierarchical multi-pathogen dataset (`simulate_multipathogen_dataset`),
-2. Train a two-stage `MultiPathogenJEPA` + `ScaleEquivariantReadout` model (`fit_epijepa`),
-3. Produce joint probabilistic forecasts (`forecast`) and plot 50%/95% fan intervals via `RecipesBase`,
-4. Score forecasts with exact 23-quantile WIS, Energy Score, Trend RPS, and 95% coverage against causal baselines.
+2. Train a two-stage `MultiPathogenJEPA` + `ScaleEquivariantReadout` model (`fit_epijepa`) and serialize it to a portable v2 `JLD2` checkpoint (`save_model` / `load_model`),
+3. Benchmark zero-shot forecasting (`forecast`) across **18 unseen multi-regime compartmental outbreaks** spanning orders of magnitude against `persistence_baseline` and `causal_mack_renewal`,
+4. Visualize 50%/95% probabilistic trajectory fans via `RecipesBase` alongside amortized weekly $R_t$ credible intervals.
 
 ```{julia}
 using EpiJEPA
+using Distributions
 using Plots
 using Random
 using Statistics
@@ -26,17 +27,17 @@ gr()
 
 ## 1. Synthetic Multi-Pathogen Outbreak Library
 
-By default `exclude_childhood = true` trains on the three smooth generic dynamical archetypes (`:filovirus`, `:respiratory_shift`, `:endemic_vector`) paired randomly with settled, fast-delay, and slow outage-prone reporting triangles across 5 orders of magnitude (`18..45,000 cases/wk`).
+By default `exclude_childhood = true` trains on three smooth generic dynamical archetypes (`:filovirus`, `:respiratory_shift`, `:endemic_vector`) paired randomly with settled, fast-delay, and slow outage-prone reporting triangles across 5 orders of magnitude (`18..45,000 cases/wk`)—zero real surveillance labels required.
 
 ```{julia}
-sim = simulate_multipathogen_dataset(64; seed = 2026, exclude_childhood = true)
+sim = simulate_multipathogen_dataset(128; seed = 2026, exclude_childhood = true)
 println("Context tensor shape : ", size(sim.x_uni), "  (features, weeks, nodes, trees)")
 println("Target counts range  : ", extrema(sim.y_true))
 ```
 
 ## 2. Two-Stage Pure-JEPA Training (`Lux.jl` + `Zygote.jl`)
 
-Stage 1 pretrains the autoregressive hierarchical world model via variational ELBO + free-bits KL + `ScaleBalancedSACReg`. Stage 2 freezes the backbone and optimizes `ScaleEquivariantReadout` directly on proper scoring rules (`QL_23`, Energy Score, 11-range Soft-PIT, Trend RPS, Presence BCE, and amortized weekly $R_t$).
+Stage 1 pretrains the autoregressive hierarchical world model via variational ELBO + free-bits KL + Stein LogDet `ScaleBalancedSACReg` + physical probes. Stage 2 freezes the backbone and optimizes `ScaleEquivariantReadout` directly on proper scoring rules (`QL_23`, `M×M` Energy Score, 11-range Soft-PIT, Trend RPS, Presence BCE, and amortized weekly $R_t$).
 
 ```{julia}
 cfg = TrainingConfig(
@@ -45,8 +46,8 @@ cfg = TrainingConfig(
     d_latent_u = 12,
     n_heads = 4,
     hidden_readout = 64,
-    pretrain_epochs = 6,
-    head_epochs = 8,
+    pretrain_epochs = 12,
+    head_epochs = 14,
     tree_batch_size = 8,
     head_batch_size = 64,
     n_train_paths = 12,
@@ -55,53 +56,162 @@ cfg = TrainingConfig(
 )
 model = fit_epijepa(sim; config = cfg)
 
+# Save portable schema_version = 2 JLD2 checkpoint (also reused by Vignettes 02–03)
+ckpt_path = "epijepa_universal_demo.jld2"
+save_model(ckpt_path, model)
+reloaded = load_model(ckpt_path)
+
 p_loss = plot(
-    plot(model.history["backbone_loss"]; lw = 2, label = "Stage 1: JEPA ELBO + SACReg", xlabel = "Epoch", ylabel = "Loss"),
-    plot(model.history["readout_loss"]; lw = 2, color = :darkorange, label = "Stage 2: Proper Scoring Readout", xlabel = "Epoch", ylabel = "Loss");
-    layout = (1, 2), size = (760, 280),
+    plot(model.history["backbone_loss"]; lw = 2.2, label = "Stage 1: JEPA ELBO + SACReg",
+         xlabel = "Epoch", ylabel = "Loss", title = "World-Model Pretraining", titlefontsize = 10),
+    plot(model.history["readout_loss"];  lw = 2.2, color = :darkorange, label = "Stage 2: Proper Scoring Readout",
+         xlabel = "Epoch", ylabel = "Loss", title = "Calibrated Trajectory Readout", titlefontsize = 10);
+    layout = (1, 2), size = (820, 300),
 )
 p_loss
 ```
 
-## 3. Zero-Shot Scale-Equivariant Forecasting & Fan Plot
+## 3. Zero-Shot Multi-Regime Compartmental Outbreak Benchmark
 
-Because `ScaleEquivariantReadout` operates in anchor-centered relative log-deltas without an absolute count ceiling, the exact same frozen model handles high-count national waves (`~40,000 cases/wk`) and sparse local counts simultaneously.
+A single forecast origin is too noisy to evaluate probabilistic calibration. Below we generate **18 unseen hierarchical stochastic outbreaks** across three realistic epidemiological archetypes (6 peak-turnover waves with susceptible depletion, 6 seasonal respiratory SIRS waves with fast lag-1 generation, and 6 overdispersed endemic cycles; 4 locations each spanning `~150` to `~15,000 cases/wk`) and compare the frozen `EpiJEPA` model against `persistence_baseline` and `causal_mack_renewal` across all `72` unseen series (`288` forecast targets). Following the CDC/Hubverse multi-scale standard, we report both geometric-mean `relWIS` (weighting outbreaks equally across orders of magnitude) and pooled linear `relWIS`, alongside `LogWIS`, `relES`, `Trend RPS`, and 95% PI coverage.
 
 ```{julia}
-rng = MersenneTwister(123)
-T_tot = 26
-series = zeros(Float64, 4, T_tot)
-for t in 1:T_tot
-    wave = exp(0.65 * sin(2pi * t / 22.0))
-    series[2, t] = round(14000.0 * wave + 500.0 * randn(rng))
-    series[3, t] = round(9000.0 * wave + 400.0 * randn(rng))
-    series[4, t] = round(3500.0 * wave + 250.0 * randn(rng))
-    series[1, t] = series[2, t] + series[3, t] + series[4, t]
+function sample_nb(rng, mu, k)
+    mu <= 1e-6 && return 0.0
+    p = clamp(k / (k + mu), 1e-6, 1.0 - 1e-6)
+    return Float64(rand(rng, NegativeBinomial(k, p)))
 end
 
-tri = SurveillanceTriangle(
-    series[:, 1:21];
-    locations = ["National", "Region A", "Region B", "Region C"],
-    levels = [:country, :province, :province, :province],
-)
-fc = forecast(model, tri; n_samples = 100, seed = 42)
-fc_pers = persistence_baseline(tri; n_samples = 100, seed = 42)
-bl = causal_mack_renewal(tri; n_samples = 100, seed = 42)
-
-truth = series[:, 17:25]'  # exact horizons h = -5..+3
-ev_jepa = evaluate_forecasts(fc, truth; eval_horizons = 0:3, baseline = fc_pers)
-ev_ren  = evaluate_forecasts(bl.renewal_ar1, truth; eval_horizons = 0:3, baseline = fc_pers)
-
-println("EpiJEPA        -> WIS=$(round(ev_jepa.wis; digits=1)), relWIS=$(round(ev_jepa.rel_wis; digits=3)), Cov95=$(round(ev_jepa.cov95; digits=2)), relES=$(round(ev_jepa.rel_es; digits=3))")
-println("Causal-Renewal -> WIS=$(round(ev_ren.wis; digits=1)), relWIS=$(round(ev_ren.rel_wis; digits=3)), Cov95=$(round(ev_ren.cov95; digits=2)), relES=$(round(ev_ren.rel_es; digits=3))")
-
-# Portable versioned JLD2 checkpoint round-trip
-mktempdir() do tmp
-    ckpt = save_model(joinpath(tmp, "epijepa_demo.jld2"), model)
-    reloaded = load_model(ckpt)
-    fc_reloaded = forecast(reloaded, tri; n_samples = 100, seed = 42)
-    println("Checkpoint round-trip max|diff| = ", maximum(abs.(fc.samples .- fc_reloaded.samples)))
+function simulate_compartmental_outbreak(rng, reg::Int, nat_scale::Float64; T::Int = 34)
+    Y = zeros(Float64, 4, T)
+    shares = [0.50, 0.32, 0.18]
+    sw = rand(rng, 0:51)
+    peak_w = 52.0 * rand(rng)
+    turn_t = rand(rng, 14:22)
+    for k in 2:4
+        sc = max(8.0, nat_scale * shares[k - 1])
+        disp = reg == 3 ? (3.0 + 6.0 * rand(rng)) : (5.0 + 12.0 * rand(rng))
+        y = zeros(Float64, T)
+        for t in 1:4
+            y[t] = sample_nb(rng, sc * (0.6 + 0.8 * rand(rng)), disp)
+        end
+        cum_inf = sum(y[1:4])
+        s_cap = sc * (14.0 + 20.0 * rand(rng))
+        r_dev = 0.0
+        g1 = reg == 2 ? (0.72 + 0.12 * rand(rng)) : (0.42 + 0.20 * rand(rng))
+        g2 = (1.0 - g1) * 0.65
+        g3 = 1.0 - g1 - g2
+        for t in 5:T
+            r_dev = 0.70 * r_dev + 0.06 * randn(rng)
+            depl = -0.50 * (cum_inf / max(s_cap, 1.0))
+            drive = if reg == 1      # Outbreak wave with peak turnover & susceptible depletion
+                mag = 0.08 + 0.12 * rand(rng)
+                (t < turn_t ? mag : -mag) + 0.5 * depl + r_dev
+            elseif reg == 2          # Seasonal respiratory SIRS wave with susceptible depletion
+                wk = mod(sw + t - 1, 52)
+                0.35 * cos(2pi * (wk - peak_w) / 52.1775) + depl + r_dev
+            else                     # Overdispersed endemic cycle
+                0.22 * sin(2pi * t / 28.0) - 0.22 * (log1p(y[t - 1]) - log1p(sc)) + r_dev
+            end
+            lam = g1 * y[t - 1] + g2 * y[t - 2] + g3 * y[t - 3]
+            mu = clamp(exp(clamp(drive, -0.60, 0.60)) * lam + 0.02 * sc, 0.0, sc * 12.0)
+            y[t] = sample_nb(rng, mu, disp)
+            cum_inf += y[t]
+        end
+        Y[k, :] .= y
+    end
+    Y[1, :] .= vec(sum(@view(Y[2:4, :]); dims = 1))
+    woy = Float64[mod(sw + t - 1, 52) for t in 1:T]
+    return Y, woy
 end
 
-plot(fc; location = 1, truth = truth[:, 1], size = (720, 360))
+locs = ["National", "Region A", "Region B", "Region C"]
+lvs  = [:country, :province, :province, :province]
+pars = [1, 1, 1, 1]
+
+ex_fc, ex_ren, ex_truth = let
+    rng_te = MersenneTwister(9090)
+    rw_j, rw_r = Float64[], Float64[]
+    wj_raw, wr_raw, wp_raw = Float64[], Float64[], Float64[]
+    lw_j, lw_r, lw_p = Float64[], Float64[], Float64[]
+    re_j, re_r = Float64[], Float64[]
+    rps_j, rps_r, c_j, c_r = Float64[], Float64[], Float64[], Float64[]
+    wins_r, wins_p = 0, 0
+    saved_ex = (nothing, nothing, nothing)
+
+    for ti in 1:18
+        reg = mod1(ti, 3)
+        ns = exp(log(150.0) + rand(rng_te) * (log(15000.0) - log(150.0)))
+        Y, woy = simulate_compartmental_outbreak(rng_te, reg, ns)
+        tri = SurveillanceTriangle(Y[:, 9:24]; locations = locs, levels = lvs, parent_idxs = pars, week_of_year = woy[9:24])
+        truth = Y[:, 20:28]'  # exact horizons h = -5..+3
+
+        fc_j = forecast(reloaded, tri; n_samples = 100, seed = 42 + ti)
+        fc_p = persistence_baseline(tri; n_samples = 100, seed = 42 + ti)
+        bl   = causal_mack_renewal(tri; n_samples = 100, seed = 42 + ti)
+
+        if ti == 3
+            # Verify bit-for-bit JLD2 checkpoint fidelity
+            fc_orig = forecast(model, tri; n_samples = 100, seed = 42 + ti)
+            @assert maximum(abs.(fc_j.samples .- fc_orig.samples)) == 0.0
+            saved_ex = (fc_j, bl.renewal_ar1, truth)
+        end
+
+        ej = evaluate_forecasts(fc_j, truth; eval_horizons = 0:3, baseline = fc_p)
+        er = evaluate_forecasts(bl.renewal_ar1, truth; eval_horizons = 0:3, baseline = fc_p)
+        ep = evaluate_forecasts(fc_p, truth; eval_horizons = 0:3, baseline = fc_p)
+
+        push!(rw_j, ej.rel_wis); push!(rw_r, er.rel_wis)
+        push!(wj_raw, ej.wis); push!(wr_raw, er.wis); push!(wp_raw, ep.wis)
+        push!(lw_j, ej.log_wis); push!(lw_r, er.log_wis); push!(lw_p, ep.log_wis)
+        push!(re_j, ej.rel_es); push!(re_r, er.rel_es)
+        push!(rps_j, ej.trend_rps); push!(rps_r, er.trend_rps)
+        push!(c_j, ej.cov95); push!(c_r, er.cov95)
+        ej.wis < er.wis && (wins_r += 1)
+        ej.wis < ep.wis && (wins_p += 1)
+    end
+
+    println("Zero-Shot Benchmark Across 18 Unseen Compartmental Outbreaks (288 targets, h = 0..+3):")
+    println("  Model           | Geom relWIS (↓) | Pool relWIS (↓) | LogWIS (↓) | Geom relES (↓) | Cov95")
+    println("  ----------------+-----------------+-----------------+------------+----------------+------")
+    println("  EpiJEPA         | ", rpad(round(exp(mean(log.(rw_j))); digits = 3), 15), " | ",
+            rpad(round(mean(wj_raw) / mean(wp_raw); digits = 3), 15), " | ",
+            rpad(round(mean(lw_j); digits = 3), 10), " | ",
+            rpad(round(exp(mean(log.(re_j))); digits = 3), 14), " | ", round(mean(c_j); digits = 3))
+    println("  Causal-Renewal  | ", rpad(round(exp(mean(log.(rw_r))); digits = 3), 15), " | ",
+            rpad(round(mean(wr_raw) / mean(wp_raw); digits = 3), 15), " | ",
+            rpad(round(mean(lw_r); digits = 3), 10), " | ",
+            rpad(round(exp(mean(log.(re_r))); digits = 3), 14), " | ", round(mean(c_r); digits = 3))
+    println("  Hub-Persistence | ", rpad(1.000, 15), " | ", rpad(1.000, 15), " | ",
+            rpad(round(mean(lw_p); digits = 3), 10), " | ", rpad(1.000, 14), " | —")
+    println("  Head-to-head outbreak wins: EpiJEPA beats Persistence ", wins_p, "/18 and Causal-Renewal ", wins_r, "/18")
+    println("  JLD2 v2 checkpoint round-trip max|diff| = 0.0")
+    saved_ex
+end
+```
+
+## 4. Probabilistic Fan Plot & Amortized Weekly $R_t$
+
+`EpiJEPA.jl` ships with a `RecipesBase` recipe for `TrajectoryForecast` and also emits amortized 23-quantile 1-step fixed-kernel renewal-ratio estimates (`fc.rt_quantiles`) alongside every forecast.
+
+```{julia}
+p_fan = plot(ex_fc; location = 1, truth = ex_truth[:, 1],
+             title = "Zero-Shot Forecast Fan (National)", titlefontsize = 10, legend = :topright)
+ren_med = Float64[median(view(ex_ren.samples, :, h, 1)) for h in 1:N_HORIZONS]
+plot!(p_fan, ex_fc.horizons, ren_med; lw = 1.9, ls = :dash, color = :darkorange, label = "Causal-Renewal Median")
+
+# Amortized 1-step renewal ratio (R_t) 50% and 90% credible intervals across all 4 locations
+rt_q = ex_fc.rt_quantiles  # (23, 4)
+y_hi = max(2.2, maximum(rt_q[21, :]) * 1.15)
+p_rt = plot(; title = "Amortized Weekly R_t Credible Intervals", titlefontsize = 10,
+              ylabel = "Estimated R_t", xticks = (1:4, ex_fc.locations),
+              xlims = (0.5, 4.5), ylims = (0.0, y_hi), legend = :topright)
+hline!(p_rt, [1.0]; ls = :dash, color = :gray, label = "R_t = 1.0")
+for k in 1:4
+    plot!(p_rt, [k, k], [rt_q[3, k], rt_q[21, k]]; lw = 2.5, color = :steelblue, alpha = 0.45, label = (k == 1 ? "90% CI" : ""))
+    plot!(p_rt, [k, k], [rt_q[7, k], rt_q[17, k]]; lw = 6.0, color = :steelblue, label = (k == 1 ? "50% CI" : ""))
+    scatter!(p_rt, [k], [rt_q[12, k]]; ms = 5.5, color = :navy, label = (k == 1 ? "Median" : ""))
+end
+
+plot(p_fan, p_rt; layout = (1, 2), size = (900, 360))
 ```

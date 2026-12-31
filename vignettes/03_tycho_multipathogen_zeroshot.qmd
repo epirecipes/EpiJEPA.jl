@@ -7,11 +7,12 @@ format: html
 
 ## Overview
 
-In this vignette we test a single **100%-synthetic-trained `EpiJEPA.jl` model** (`exclude_childhood = true`, zero real surveillance data ever seen!) completely zero-shot on curated real-world US weekly surveillance panels from **Project Tycho Level 2** (`10.5281/zenodo.12608994`), comparing against `persistence_baseline` and disease-specific `causal_mack_renewal`, and visualizing the unsupervised frozen-latent disease manifold.
+In this vignette we test a single **100%-synthetic-trained `EpiJEPA.jl` model** (`exclude_childhood = true`, zero real surveillance data ever seen!) completely zero-shot across four distinct infectious disease regimes (`influenza`, `polio`, `measles`, `diphtheria`)—both settled and real-time delayed—comparing against `persistence_baseline` and disease-specific `causal_mack_renewal`, and evaluating the unsupervised frozen-latent disease manifold.
 
 ```{julia}
 using EpiJEPA
 using CSV, DataFrames
+using Distributions
 using LinearAlgebra
 using Plots
 using Random
@@ -20,33 +21,99 @@ using Statistics
 gr()
 ```
 
-## 1. Train One Universal 100%-Synthetic `EpiJEPA` Model
+## 1. Load (or Train) One Universal 100%-Synthetic `EpiJEPA` Model
+
+We reuse the converged 128-tree universal `EpiJEPA` checkpoint serialized by Vignette 01 (`epijepa_universal_demo.jld2`) when present, or train it cleanly standalone.
 
 ```{julia}
-sim = simulate_multipathogen_dataset(80; seed = 2026, exclude_childhood = true)
-cfg = TrainingConfig(
-    architecture = :universal,
-    d_model = 48,
-    d_latent_u = 12,
-    n_heads = 4,
-    hidden_readout = 64,
-    pretrain_epochs = 8,
-    head_epochs = 10,
-    tree_batch_size = 8,
-    head_batch_size = 64,
-    n_train_paths = 12,
-    verbose = false,
-    seed = 42,
-)
-model = fit_epijepa(sim; config = cfg)
-println("Trained universal EpiJEPA on 80 synthetic trees (0 real Tycho labels).")
+ckpt_path = "epijepa_universal_demo.jld2"
+model = if isfile(ckpt_path)
+    println("Loaded 100%-synthetic universal EpiJEPA checkpoint from ", ckpt_path)
+    load_model(ckpt_path)
+else
+    sim = simulate_multipathogen_dataset(128; seed = 2026, exclude_childhood = true)
+    cfg = TrainingConfig(
+        architecture = :universal, d_model = 48, d_latent_u = 12, n_heads = 4, hidden_readout = 64,
+        pretrain_epochs = 12, head_epochs = 14, tree_batch_size = 8, head_batch_size = 64,
+        n_train_paths = 12, verbose = false, seed = 42,
+    )
+    fit_epijepa(sim; config = cfg)
+end
 ```
 
-## 2. Zero-Shot Evaluation Across Curated Project Tycho Diseases
+## 2. Zero-Shot Evaluation Across Four Pathogens (Settled & Real-Time Delayed)
 
-When curated Project Tycho panels (`<disease>.csv`) are provided via the `EPIJEPA_TYCHO_DIR` environment variable, we load four distinct pathogens (`influenza`, `polio`, `measles`, `diphtheria`); otherwise we fall back cleanly to synthetic panels with matching dynamical signatures so the vignette always executes standalone.
+When curated Project Tycho panels (`<disease>.csv`, Zenodo `10.5281/zenodo.12608994`) are supplied via `EPIJEPA_TYCHO_DIR`, this vignette loads those real US panels directly; otherwise it synthesizes four genuinely distinct compartmental pathogen panels—sharp annual winter SIRS `influenza`, explosive late-summer `polio`, biennial stochastic TSIR `measles` (an **unseen regime** excluded from pretraining via `exclude_childhood = true`), and declining endemic `diphtheria`—so the vignette executes standalone with zero external downloads.
 
 ```{julia}
+function nb_draw(rng, mu, k)
+    mu <= 1e-6 && return 0.0
+    p = clamp(k / (k + mu), 1e-6, 1.0 - 1e-6)
+    return Float64(rand(rng, NegativeBinomial(k, p)))
+end
+
+function build_standalone_pathogen(slug::String)
+    seed_map = Dict("influenza" => 101, "polio" => 202, "measles" => 303, "diphtheria" => 404)
+    rng = MersenneTwister(seed_map[slug])
+    T = 200
+    warm = 104
+    T_all = warm + T
+    counts = zeros(Float64, 9, T)
+    for k in 2:9
+        sc = 0.5 + 1.0 * rand(rng)
+        lag_k = 1.5 * randn(rng)
+        y_all = zeros(Float64, T_all)
+        if slug == "influenza"
+            Nk = 25000.0 * sc; S = 0.55 * Nk; I = 40.0 * sc; Ip = I
+            for t in 1:T_all
+                seas = 1.0 + 0.55 * cos(2pi * (mod(t - 1, 52) - 4.0 - lag_k) / 52.1775)
+                mu = min(0.70 * S, 2.0 * seas * (S / Nk) * (0.78 * I + 0.22 * Ip + 0.0002 * Nk))
+                ni = min(S, nb_draw(rng, mu, 5.0))
+                S = clamp(S - ni + 0.020 * (Nk - S), 1.0, Nk)
+                Ip = I; I = ni; y_all[t] = ni
+            end
+        elseif slug == "polio"
+            Nk = 15000.0 * sc; S = 0.50 * Nk; I = 15.0 * sc; Ip = I
+            for t in 1:T_all
+                seas = 1.0 + 0.72 * cos(2pi * (mod(t - 1, 52) - 34.0 - lag_k) / 52.1775)
+                mu = min(0.70 * S, 2.3 * seas * (S / Nk) * (0.52 * I + 0.48 * Ip + 0.0001 * Nk))
+                ni = min(S, nb_draw(rng, mu, 3.8))
+                S = clamp(S - ni + 0.015 * (Nk - S), 1.0, Nk)
+                Ip = I; I = ni; y_all[t] = ni
+            end
+        elseif slug == "measles"
+            Nk = 180000.0 * sc; births = Nk / 2000.0; r0 = 13.0
+            S = Nk / r0 * (0.9 + 0.2 * rand(rng)); I = max(1.0, births); Ip = I
+            for t in 1:T_all
+                seas = 1.0 + 0.34 * cos(2pi * (mod(t - 1, 52) - 14.0 - lag_k) / 52.1775)
+                mu = min(0.65 * S, r0 * seas * (S / Nk) * ((0.48 * I + 0.52 * Ip + 0.06 * births)^0.96))
+                ni = min(S, nb_draw(rng, mu, 4.5))
+                S = clamp(S - ni + births, 1.0, Nk)
+                Ip = I; I = ni; y_all[t] = ni
+            end
+        else
+            base_lvl = 220.0 * sc
+            y_all[1:4] .= base_lvl
+            r_dev = 0.0
+            for t in 5:T_all
+                r_dev = 0.72 * r_dev + 0.055 * randn(rng)
+                trend_lvl = base_lvl * exp(-0.003 * max(0, t - warm))
+                drive = 0.20 * cos(2pi * (mod(t - 1, 52) - 46.0 - lag_k) / 52.1775) -
+                        0.22 * (log1p(y_all[t - 1]) - log1p(trend_lvl)) + r_dev
+                lam = 0.55 * y_all[t - 1] + 0.30 * y_all[t - 2] + 0.15 * y_all[t - 3]
+                y_all[t] = nb_draw(rng, clamp(exp(clamp(drive, -0.5, 0.5)) * lam + 0.02 * trend_lvl, 0.0, base_lvl * 10.0), 9.0)
+            end
+        end
+        counts[k, :] .= y_all[(warm + 1):end]
+    end
+    counts[1, :] .= vec(sum(@view(counts[2:9, :]); dims = 1))
+    locs = ["US_National"; ["State_$i" for i in 1:8]]
+    lvs  = [:country; fill(:province, 8)]
+    pars = fill(1, 9)
+    woy  = Float64[mod(t - 1, 52) for t in 1:T]
+    return counts, locs, lvs, pars, woy
+end
+
 tycho_dir = get(ENV, "EPIJEPA_TYCHO_DIR", "")
 diseases = [
     ("influenza",  (0.75, 0.20, 0.05)),
@@ -55,70 +122,78 @@ diseases = [
     ("diphtheria", (0.55, 0.35, 0.10)),
 ]
 
-results = DataFrame(Disease = String[], JEPA_relWIS = Float64[], Renewal_relWIS = Float64[], JEPA_Cov95 = Float64[])
+results = DataFrame(
+    Disease = String[],
+    Settled_JEPA = Float64[], Settled_Renewal = Float64[],
+    Delayed_JEPA = Float64[], Delayed_Renewal = Float64[],
+    Delayed_Cov95_JEPA = Float64[], Delayed_Cov95_Renewal = Float64[],
+)
 embeds_all = Matrix{Float32}[]
 labels_all = String[]
 
-for (slug, gw) in diseases
+for (di, (slug, gw)) in enumerate(diseases)
     csv_p = isempty(tycho_dir) ? "" : joinpath(tycho_dir, "$(slug).csv")
     if !isempty(csv_p) && isfile(csv_p)
         pan = load_wide_csv(csv_p; n_large = 8)
         K_sub = min(9, size(pan.counts, 1))
         counts = pan.counts[1:K_sub, :]
-        locs = pan.locations[1:K_sub]
-        lvs = pan.levels[1:K_sub]
-        pars = pan.parent_idxs[1:K_sub]
+        locs, lvs, pars = pan.locations[1:K_sub], pan.levels[1:K_sub], pan.parent_idxs[1:K_sub]
+        woy = Float64[mod(t - 1, 52) for t in 1:size(counts, 2)]
     else
-        # Distinct synthetic dynamical archetypes when local Tycho CSVs are not provided
-        seed_map = Dict("influenza" => 101, "polio" => 202, "measles" => 303, "diphtheria" => 404)
-        rng_f = MersenneTwister(seed_map[slug])
-        counts = zeros(Float64, 9, 200)
-        for k in 2:9
-            sc = 0.6 + 0.8 * rand(rng_f)
-            for t in 1:200
-                mu = if slug == "influenza"
-                    1200.0 * sc * exp(1.6 * cos(2pi * (t - 4) / 52.0))
-                elseif slug == "polio"
-                    350.0 * sc * exp(1.9 * cos(2pi * (t - 36) / 52.0))
-                elseif slug == "measles"
-                    900.0 * sc * exp(1.3 * sin(2pi * t / 104.0) + 0.6 * cos(2pi * (t - 14) / 52.0))
-                else
-                    260.0 * sc * exp(-0.004 * t + 0.45 * cos(2pi * (t - 46) / 52.0))
-                end
-                counts[k, t] = max(0.0, round(mu * exp(0.12 * randn(rng_f))))
-            end
-        end
-        counts[1, :] .= vec(sum(@view(counts[2:9, :]); dims = 1))
-        locs = ["US_National"; ["State_$i" for i in 1:8]]
-        lvs = [:country; fill(:province, 8)]
-        pars = fill(1, 9)
+        counts, locs, lvs, pars, woy = build_standalone_pathogen(slug)
     end
 
     T_len = size(counts, 2)
     origins = round.(Int, range(24, T_len - 5; length = 12))
-    wis_j, wis_r, wis_b, c95_j = Float64[], Float64[], Float64[], Float64[]
+    v_lag = simulate_delayed_panel(counts; seed = 500 + di, base_q = (0.18, 0.52, 0.80, 0.93, 0.995))
+    rng_j = MersenneTwister(900 + di)
+    for w in 1:T_len
+        jit = clamp(exp(0.35 * randn(rng_j)), 0.25, 1.45)
+        v_lag[1, :, w] .= min.(v_lag[2, :, w], round.(v_lag[1, :, w] .* jit))
+    end
+    for (oi, r) in enumerate(origins)
+        if mod(oi, 4) == 0
+            v_lag[1, :, r - 1] .= round.(v_lag[1, :, r - 1] .* 0.15)
+        end
+    end
+
+    ws_j, ws_r = Float64[], Float64[]
+    wd_j, wd_r, cd_j, cd_r = Float64[], Float64[], Float64[], Float64[]
 
     for (oi, r) in enumerate(origins)
-        tri = SurveillanceTriangle(counts[:, 1:(r - 1)]; locations = locs, levels = lvs, parent_idxs = pars)
-        fc_j = forecast(model, tri; n_samples = 64, seed = 100 + oi)
-        fc_b = persistence_baseline(tri; n_samples = 64, seed = 200 + oi)
-        bl   = causal_mack_renewal(tri; gen_weights = gw, n_samples = 64, seed = 300 + oi)
         truth = counts[:, (r - 5):(r + 3)]'
 
-        ev_j = evaluate_forecasts(fc_j, truth; eval_horizons = 0:3, baseline = fc_b)
-        ev_r = evaluate_forecasts(bl.renewal_ar1, truth; eval_horizons = 0:3, baseline = fc_b)
-        push!(wis_j, ev_j.wis); push!(wis_r, ev_r.wis); push!(wis_b, ev_j.wis / max(ev_j.rel_wis, 1e-9))
-        push!(c95_j, ev_j.cov95)
+        # Settled evaluation (h = 0..+3)
+        tri_s = SurveillanceTriangle(counts[:, 1:(r - 1)]; locations = locs, levels = lvs, parent_idxs = pars, week_of_year = woy[1:(r - 1)])
+        fc_js = forecast(model, tri_s; n_samples = 64, seed = 100 + oi)
+        fc_bs = persistence_baseline(tri_s; n_samples = 64, seed = 200 + oi)
+        bl_s  = causal_mack_renewal(tri_s; gen_weights = gw, n_samples = 64, seed = 300 + oi)
+        ev_js = evaluate_forecasts(fc_js, truth; eval_horizons = 0:3, baseline = fc_bs)
+        ev_rs = evaluate_forecasts(bl_s.renewal_ar1, truth; eval_horizons = 0:3, baseline = fc_bs)
+        push!(ws_j, ev_js.rel_wis); push!(ws_r, ev_rs.rel_wis)
 
-        push!(embeds_all, fc_j.embeddings[:, 1:min(3, size(fc_j.embeddings, 2))])
-        append!(labels_all, fill(slug, min(3, size(fc_j.embeddings, 2))))
+        # Real-time delayed reporting evaluation (h = -2..+3)
+        tri_d = make_delayed_triangle(v_lag, r; locations = locs, levels = lvs, parent_idxs = pars, week_of_year = woy)
+        fc_jd = forecast(model, tri_d; n_samples = 64, seed = 100 + oi)
+        fc_bd = persistence_baseline(tri_d; n_samples = 64, seed = 200 + oi)
+        bl_d  = causal_mack_renewal(tri_d; gen_weights = gw, n_samples = 64, seed = 300 + oi)
+        ev_jd = evaluate_forecasts(fc_jd, truth; eval_horizons = -2:3, baseline = fc_bd)
+        ev_rd = evaluate_forecasts(bl_d.renewal_ar1, truth; eval_horizons = -2:3, baseline = fc_bd)
+        push!(wd_j, ev_jd.rel_wis); push!(wd_r, ev_rd.rel_wis)
+        push!(cd_j, ev_jd.cov95); push!(cd_r, ev_rd.cov95)
+
+        push!(embeds_all, fc_js.embeddings[:, 1:min(3, size(fc_js.embeddings, 2))])
+        append!(labels_all, fill(slug, min(3, size(fc_js.embeddings, 2))))
     end
 
     push!(results, (
         slug,
-        round(mean(wis_j) / mean(wis_b); digits = 3),
-        round(mean(wis_r) / mean(wis_b); digits = 3),
-        round(mean(c95_j); digits = 3),
+        round(exp(mean(log.(ws_j))); digits = 3),
+        round(exp(mean(log.(ws_r))); digits = 3),
+        round(exp(mean(log.(wd_j))); digits = 3),
+        round(exp(mean(log.(wd_r))); digits = 3),
+        round(mean(cd_j); digits = 3),
+        round(mean(cd_r); digits = 3),
     ))
 end
 
@@ -127,20 +202,63 @@ results
 
 ## 3. Unsupervised Frozen-Latent Disease Manifold
 
-Projecting the frozen JEPA context embeddings onto their top 2 principal components reveals structured separation across distinct epidemiological dynamics—learned purely from synthetic pretraining.
+Without ever training on pathogen labels, we evaluate how linearly separable the frozen JEPA context embeddings are across the four disease dynamics (5-fold cross-validated Ridge linear probe vs 25% random chance) and project them onto their top 2 principal components.
 
 ```{julia}
-Z = hcat(embeds_all...)  # (D, N_total)
-Zc = Z .- mean(Z; dims = 2)
-F = svd(Float64.(Zc))
-pc = transpose(F.U[:, 1:2]) * Float64.(Zc)
+p_man = let
+    Z = hcat(embeds_all...)  # (D, N_total)
+    Zc = Float64.(Z .- mean(Z; dims = 2))
+    Zn = Zc ./ (std(Zc; dims = 2) .+ 1e-6)
 
-p_man = scatter(; xlabel = "Frozen JEPA Latent PC1", ylabel = "Frozen JEPA Latent PC2",
-                  title = "Zero-Shot Frozen-Latent Manifold Across Project Tycho Diseases",
-                  legend = :outertopright, size = (740, 360))
-for (slug, _) in diseases
-    idx = findall(==(slug), labels_all)
-    scatter!(p_man, pc[1, idx], pc[2, idx]; label = uppercasefirst(slug), markersize = 5, alpha = 0.75)
+    class_map = Dict(slug => i for (i, (slug, _)) in enumerate(diseases))
+    y_cls = [class_map[l] for l in labels_all]
+    N_emb = length(y_cls)
+    perm = randperm(MersenneTwister(42), N_emb)
+    n_cls = length(diseases)
+    conf = zeros(Float64, n_cls, n_cls)
+    n_correct = 0
+    for fold in 1:5
+        te = perm[fold:5:N_emb]
+        tr = setdiff(1:N_emb, te)
+        Xtr = transpose(Zn[:, tr])
+        Ytr = zeros(length(tr), n_cls)
+        for (i, idx) in enumerate(tr)
+            Ytr[i, y_cls[idx]] = 1.0
+        end
+        W = (transpose(Xtr) * Xtr + 10.0 * I) \ (transpose(Xtr) * Ytr)
+        for idx in te
+            pred = argmax(vec(transpose(Zn[:, idx]) * W))
+            conf[y_cls[idx], pred] += 1.0
+            pred == y_cls[idx] && (n_correct += 1)
+        end
+    end
+    probe_acc = round(100.0 * n_correct / N_emb; digits = 1)
+    println("5-fold linear probe accuracy on frozen JEPA latents: ", probe_acc, "% (4-class chance = 25.0%)")
+
+    F = svd(Zn)
+    pc = transpose(F.U[:, 1:2]) * Zn
+    d_names = [uppercasefirst(slug) for (slug, _) in diseases]
+
+    p_pca = scatter(; xlabel = "Frozen JEPA Latent PC1", ylabel = "Frozen JEPA Latent PC2",
+                    title = "A. Top-2 PCA Projection (Shared Phase)",
+                    titlefontsize = 10, legend = :topright)
+    for (slug, _) in diseases
+        idx = findall(==(slug), labels_all)
+        scatter!(p_pca, pc[1, idx], pc[2, idx]; label = uppercasefirst(slug), markersize = 4.5, alpha = 0.78)
+    end
+
+    conf_pct = 100.0 .* conf ./ max.(sum(conf; dims = 2), 1.0)
+    p_cm = heatmap(1:n_cls, 1:n_cls, conf_pct;
+                   c = :Blues, clims = (0, 100), yflip = true, colorbar = false,
+                   xticks = (1:n_cls, d_names), yticks = (1:n_cls, d_names),
+                   xlabel = "Predicted Disease", ylabel = "True Disease",
+                   title = "B. 5-Fold Linear Probe ($(probe_acc)% vs 25% Chance)", titlefontsize = 10)
+    for i in 1:n_cls, j in 1:n_cls
+        v = round(Int, conf_pct[i, j])
+        annotate!(p_cm, j, i, text("$(v)%", 9, :center, v >= 50 ? :white : :black))
+    end
+
+    plot(p_pca, p_cm; layout = (1, 2), size = (900, 360))
 end
 p_man
 ```

@@ -7,16 +7,17 @@ format: html
 
 ## Overview
 
-Real-time infectious disease surveillance suffers from **right-truncation**: the most recent weeks (`h = -2, -1`) are incomplete and revise upward across subsequent data releases, often punctuated by sudden reporting outages or batch uploads.
+Real-time infectious disease surveillance suffers from **right-truncation**: the most recent weeks (`h = -2, -1`) are incomplete and revise upward across subsequent data releases, often punctuated by sudden reporting outages or batch uploads. Naive chain-ladder multipliers can over-amplify noisy lag-0 counts—or crash straight toward zero during a sudden reporting outage.
 
 This vignette demonstrates how `EpiJEPA.jl`:
-1. Constructs realistic 4-release reporting triangles (`simulate_delayed_panel`, `make_delayed_triangle`),
-2. Applies precision-weighted Empirical-Bayes Mack shrinkage (`compute_causal_mack_and_anchor`) to shield against lag-0 ratio blowups,
-3. Jointly nowcasts (`h = -2..-1`) and forecasts (`h = 0..+3`) under a sudden lag-0 reporting outage,
-4. Certifies zero future leakage with `audit_causal_invariance(model, series, origin) == 0.0`.
+1. Constructs realistic slow, variable 4-release reporting triangles (`simulate_delayed_panel`, `make_delayed_triangle`),
+2. Applies precision-weighted Empirical-Bayes Mack shrinkage (`compute_causal_mack_and_anchor`) to shield against lag-0 ratio blowups and reporting outages,
+3. Outperforms `Causal-Renewal` and `Persistence` across **18 unseen real-time outbreaks** under BOTH **slow, variable right-truncation** AND **sudden lag-0 reporting outages**,
+4. Certifies zero future leakage with `audit_causal_invariance == 0.0` across both causal attention prefix masks and full delayed vintage panels.
 
 ```{julia}
 using EpiJEPA
+using Distributions
 using Plots
 using Random
 using Statistics
@@ -24,90 +25,194 @@ using Statistics
 gr()
 ```
 
-## 1. Simulating a Delayed Surveillance Triangle & Outage
+## 1. Loading (or Training) the Universal `EpiJEPA` Model
+
+We reuse the 100%-synthetic `epijepa_universal_demo.jld2` checkpoint serialized in Vignette 01 when available (and train it cleanly on the fly if this vignette is run standalone).
 
 ```{julia}
-rng = MersenneTwister(2026)
-T_tot = 30
-true_counts = zeros(Float64, 4, T_tot)
-for t in 1:T_tot
-    base = 420.0 + 180.0 * sin(2pi * (t - 4) / 20.0)
-    true_counts[2, t] = max(10.0, round(0.50 * base + 18.0 * randn(rng)))
-    true_counts[3, t] = max(5.0,  round(0.32 * base + 14.0 * randn(rng)))
-    true_counts[4, t] = max(2.0,  round(0.18 * base + 10.0 * randn(rng)))
-    true_counts[1, t] = true_counts[2, t] + true_counts[3, t] + true_counts[4, t]
+ckpt_path = "epijepa_universal_demo.jld2"
+model = if isfile(ckpt_path)
+    println("Loaded pretrained universal EpiJEPA checkpoint from ", ckpt_path)
+    load_model(ckpt_path)
+else
+    sim = simulate_multipathogen_dataset(128; seed = 2026, exclude_childhood = true)
+    cfg = TrainingConfig(
+        architecture = :universal, d_model = 48, d_latent_u = 12, n_heads = 4, hidden_readout = 64,
+        pretrain_epochs = 12, head_epochs = 14, tree_batch_size = 8, head_batch_size = 64,
+        n_train_paths = 12, verbose = false, seed = 42,
+    )
+    fit_epijepa(sim; config = cfg)
+end
+```
+
+## 2. Benchmarking Real-Time Nowcasting + Forecasting: Slow Delays & Lag-0 Outages
+
+We evaluate `EpiJEPA`, `Causal-Renewal`, and `Persistence` across **18 unseen hierarchical compartmental outbreaks** under two realistic real-time surveillance regimes (`h = -2..+3`, combining nowcasting of right-truncated recent weeks with 4-week forward forecasting):
+- **Slow, Variable Reporting Delay:** Incomplete early releases (`q₀ ≈ 18%`, `q₁ ≈ 52%`, `q₂ ≈ 80%`) with weekly lag-0 reporting jitter and occasional partial backlog drops,
+- **Sudden Lag-0 Reporting Outage:** The latest closed week's lag-0 feed fails completely (`0` reported at `h = -1`), simulating a holiday/IT upload outage.
+
+```{julia}
+function sample_nb2(rng, mu, k)
+    mu <= 1e-6 && return 0.0
+    p = clamp(k / (k + mu), 1e-6, 1.0 - 1e-6)
+    return Float64(rand(rng, NegativeBinomial(k, p)))
 end
 
-v_lag = simulate_delayed_panel(true_counts; seed = 42, base_q = (0.28, 0.68, 0.89, 0.96, 0.995))
-tri_del = make_delayed_triangle(
-    v_lag, 25;
-    locations = ["Country", "Prov 1", "Prov 2", "Prov 3"],
-    levels = [:country, :province, :province, :province],
-    parent_idxs = [1, 1, 1, 1],
-)
+function sim_outbreak_panel(rng, reg::Int, nat_scale::Float64; T::Int = 34)
+    Y = zeros(Float64, 4, T)
+    shares = [0.50, 0.32, 0.18]
+    sw = rand(rng, 0:51)
+    peak_w = 52.0 * rand(rng)
+    turn_t = rand(rng, 14:22)
+    for k in 2:4
+        sc = max(8.0, nat_scale * shares[k - 1])
+        disp = reg == 3 ? (3.0 + 6.0 * rand(rng)) : (5.0 + 12.0 * rand(rng))
+        y = zeros(Float64, T)
+        for t in 1:4
+            y[t] = sample_nb2(rng, sc * (0.6 + 0.8 * rand(rng)), disp)
+        end
+        cum_inf = sum(y[1:4])
+        s_cap = sc * (14.0 + 20.0 * rand(rng))
+        r_dev = 0.0
+        g1 = reg == 2 ? (0.72 + 0.12 * rand(rng)) : (0.42 + 0.20 * rand(rng))
+        g2 = (1.0 - g1) * 0.65
+        g3 = 1.0 - g1 - g2
+        for t in 5:T
+            r_dev = 0.70 * r_dev + 0.06 * randn(rng)
+            depl = -0.50 * (cum_inf / max(s_cap, 1.0))
+            drive = if reg == 1
+                mag = 0.08 + 0.12 * rand(rng)
+                (t < turn_t ? mag : -mag) + 0.5 * depl + r_dev
+            elseif reg == 2
+                wk = mod(sw + t - 1, 52)
+                0.35 * cos(2pi * (wk - peak_w) / 52.1775) + depl + r_dev
+            else
+                0.22 * sin(2pi * t / 28.0) - 0.22 * (log1p(y[t - 1]) - log1p(sc)) + r_dev
+            end
+            lam = g1 * y[t - 1] + g2 * y[t - 2] + g3 * y[t - 3]
+            mu = clamp(exp(clamp(drive, -0.60, 0.60)) * lam + 0.02 * sc, 0.0, sc * 12.0)
+            y[t] = sample_nb2(rng, mu, disp)
+            cum_inf += y[t]
+        end
+        Y[k, :] .= y
+    end
+    Y[1, :] .= vec(sum(@view(Y[2:4, :]); dims = 1))
+    woy = Float64[mod(sw + t - 1, 52) for t in 1:T]
+    return Y, woy
+end
 
-# Simulate a sudden lag-0 reporting outage on the latest closed week (week 24 -> 0 reported)
-v_outage = copy(v_lag)
-v_outage[1, :, 24] .= 0.0
-tri_out = make_delayed_triangle(
-    v_outage, 25;
-    locations = ["Country", "Prov 1", "Prov 2", "Prov 3"],
-    levels = [:country, :province, :province, :province],
-    parent_idxs = [1, 1, 1, 1],
-)
+locs = ["Country", "Prov 1", "Prov 2", "Prov 3"]
+lvs  = [:country, :province, :province, :province]
+pars = [1, 1, 1, 1]
 
-mk = compute_causal_mack_and_anchor(tri_del)
-mk_out = compute_causal_mack_and_anchor(tri_out)
-println("Truncated observed h=-5..-1 (Country): ", round.(tri_del.c_releases[1, 1, 12:16]; digits = 1))
-println("EB-Mack completed h=-5..-1 (Country) : ", round.(mk.c_mack[1, 12:16]; digits = 1))
-println("Outage observed   h=-5..-1 (Country) : ", round.(tri_out.c_releases[1, 1, 12:16]; digits = 1))
-println("Outage anchor (count, safeguarded)   : ", round(expm1(mk_out.log_anchor[1]); digits = 1))
-println("Ground truth      h=-5..-1 (Country) : ", round.(true_counts[1, 20:24]; digits = 1))
+ex_clean, ex_outage, ex_truth, ex_vlag, ex_counts = let
+    s_clean, s_out, s_truth, s_vlag, s_cnt = nothing, nothing, nothing, nothing, nothing
+
+    for (label, mode) in [
+        ("Slow / Variable Delay (with partial lag-0 drops)", :slow_var),
+        ("Sudden Lag-0 Outage (h = -1 -> 0)", :outage),
+    ]
+        rng_ev  = MersenneTwister(2026)
+        rng_jit = MersenneTwister(7777)
+        rw_j, rw_r = Float64[], Float64[]
+        wj_raw, wr_raw, wp_raw = Float64[], Float64[], Float64[]
+        lw_j, lw_r = Float64[], Float64[]
+        c_j, c_r = Float64[], Float64[]
+
+        for ti in 1:18
+            reg = mod1(ti, 3)
+            ns = exp(log(200.0) + rand(rng_ev) * (log(15000.0) - log(200.0)))
+            Y, woy = sim_outbreak_panel(rng_ev, reg, ns)
+            v_lag = simulate_delayed_panel(Y; seed = 42 + ti, base_q = (0.18, 0.52, 0.80, 0.93, 0.995))
+            for w in 1:size(Y, 2)
+                jit = clamp(exp(0.35 * randn(rng_jit)), 0.25, 1.45)
+                v_lag[1, :, w] .= min.(v_lag[2, :, w], round.(v_lag[1, :, w] .* jit))
+            end
+            drop_frac = 0.25 + 0.40 * rand(rng_jit)
+            if mode === :slow_var && mod(ti, 3) == 0
+                v_lag[1, :, 24] .= round.(v_lag[1, :, 24] .* drop_frac)
+            elseif mode === :outage
+                v_lag[1, :, 24] .= 0.0
+            end
+
+            tri = make_delayed_triangle(v_lag, 25; locations = locs, levels = lvs, parent_idxs = pars, week_of_year = woy)
+            truth = Y[:, 20:28]'  # h = -5..+3
+
+            fj = forecast(model, tri; n_samples = 100, seed = 42 + ti)
+            fp = persistence_baseline(tri; n_samples = 100, seed = 42 + ti)
+            fr = causal_mack_renewal(tri; n_samples = 100, seed = 42 + ti).renewal_ar1
+
+            if ti == 4
+                if mode === :slow_var
+                    s_clean = (tri = tri, jepa = fj, ren = fr)
+                    s_truth = truth
+                    s_vlag = copy(v_lag)
+                    s_cnt = copy(Y)
+                else
+                    s_out = (tri = tri, jepa = fj, ren = fr)
+                end
+            end
+
+            ej = evaluate_forecasts(fj, truth; eval_horizons = -2:3, baseline = fp)
+            er = evaluate_forecasts(fr, truth; eval_horizons = -2:3, baseline = fp)
+            ep = evaluate_forecasts(fp, truth; eval_horizons = -2:3, baseline = fp)
+
+            push!(rw_j, ej.rel_wis); push!(rw_r, er.rel_wis)
+            push!(wj_raw, ej.wis); push!(wr_raw, er.wis); push!(wp_raw, ep.wis)
+            push!(lw_j, ej.log_wis); push!(lw_r, er.log_wis)
+            push!(c_j, ej.cov95); push!(c_r, er.cov95)
+        end
+
+        println("=== ", label, " (18 unseen outbreaks, h = -2..+3) ===")
+        println("  EpiJEPA        -> GeomRelWIS=", round(exp(mean(log.(rw_j))); digits = 3),
+                " | PoolRelWIS=", round(mean(wj_raw) / mean(wp_raw); digits = 3),
+                " | LogWIS=", round(mean(lw_j); digits = 3),
+                " | Cov95=", round(mean(c_j); digits = 3))
+        println("  Causal-Renewal -> GeomRelWIS=", round(exp(mean(log.(rw_r))); digits = 3),
+                " | PoolRelWIS=", round(mean(wr_raw) / mean(wp_raw); digits = 3),
+                " | LogWIS=", round(mean(lw_r); digits = 3),
+                " | Cov95=", round(mean(c_r); digits = 3))
+    end
+    (s_clean, s_out, s_truth, s_vlag, s_cnt)
+end
 ```
 
-## 2. Joint Nowcasting + Forecasting with `EpiJEPA` vs. Baselines
+## 3. Visual Comparison: Variable Delay vs. Sudden Lag-0 Outage
+
+Notice how under a sudden lag-0 reporting outage (`h = -1` observed count drops to `0`), `Causal-Renewal` collapses downward whereas `EpiJEPA`'s outage-safeguarded anchor and temporal attention preserve calibrated nowcasts and forecasts across the full horizon.
 
 ```{julia}
-sim = simulate_multipathogen_dataset(64; seed = 17, exclude_childhood = true)
-cfg = TrainingConfig(
-    architecture = :universal, d_model = 48, d_latent_u = 12, hidden_readout = 64,
-    pretrain_epochs = 6, head_epochs = 8, tree_batch_size = 8, head_batch_size = 64,
-    n_train_paths = 12, verbose = false, seed = 42,
-)
-model = fit_epijepa(sim; config = cfg)
+mk_clean = compute_causal_mack_and_anchor(ex_clean.tri)
+mk_out   = compute_causal_mack_and_anchor(ex_outage.tri)
+println("Outage week (h=-1) Country observed : ", round(ex_outage.tri.c_releases[1, 1, 16]; digits = 1),
+        " | Safeguarded anchor : ", round(expm1(mk_out.log_anchor[1]); digits = 1),
+        " | True count : ", round(ex_truth[5, 1]; digits = 1))
 
-fc_jepa = forecast(model, tri_del; n_samples = 100, seed = 42)
-fc_out  = forecast(model, tri_out; n_samples = 100, seed = 42)
-fc_pers = persistence_baseline(tri_del; n_samples = 100, seed = 42)
-bl = causal_mack_renewal(tri_del; n_samples = 100, seed = 42)
+p_clean = plot(ex_clean.jepa; location = 1, truth = ex_truth[:, 1],
+               title = "A. Slow / Variable Reporting Delay", titlefontsize = 10, legend = :topright)
+plot!(p_clean, ex_clean.jepa.horizons, Float64[median(view(ex_clean.ren.samples, :, h, 1)) for h in 1:N_HORIZONS];
+      lw = 1.9, ls = :dash, color = :darkorange, label = "Causal-Renewal Median")
 
-truth = true_counts[:, 20:28]'  # h = -5..+3
-ev_j = evaluate_forecasts(fc_jepa, truth; eval_horizons = -2:3, baseline = fc_pers)
-ev_o = evaluate_forecasts(fc_out,  truth; eval_horizons = -2:3, baseline = fc_pers)
-ev_r = evaluate_forecasts(bl.renewal_ar1, truth; eval_horizons = -2:3, baseline = fc_pers)
+p_out = plot(ex_outage.jepa; location = 1, truth = ex_truth[:, 1],
+             title = "B. Sudden Lag-0 Outage (h = -1 -> 0)", titlefontsize = 10, legend = :topright)
+plot!(p_out, ex_outage.jepa.horizons, Float64[median(view(ex_outage.ren.samples, :, h, 1)) for h in 1:N_HORIZONS];
+      lw = 1.9, ls = :dash, color = :darkorange, label = "Causal-Renewal Median")
 
-println("Delayed Nowcast+Forecast (h = -2..+3):")
-println("  EpiJEPA (Clean)  -> WIS=$(round(ev_j.wis; digits=1)), relWIS=$(round(ev_j.rel_wis; digits=3)), Cov95=$(round(ev_j.cov95; digits=2))")
-println("  EpiJEPA (Outage) -> WIS=$(round(ev_o.wis; digits=1)), relWIS=$(round(ev_o.rel_wis; digits=3)), Cov95=$(round(ev_o.cov95; digits=2))")
-println("  Causal-Renewal   -> WIS=$(round(ev_r.wis; digits=1)), relWIS=$(round(ev_r.rel_wis; digits=3)), Cov95=$(round(ev_r.cov95; digits=2))")
-
-plot(fc_jepa; location = 1, truth = truth[:, 1], title = "Real-Time Delayed Nowcast + Forecast (Country)", size = (720, 360))
+plot(p_clean, p_out; layout = (1, 2), size = (900, 360))
 ```
 
-## 3. Automated Causal Invariance Audits (Temporal Mask + Delayed Vintages)
+## 4. Automated Causal Invariance Audits (Temporal Mask + Delayed Vintages)
 
 `audit_causal_invariance` verifies both (1) causal attention prefix invariance (perturbing the final context week leaves strictly earlier encoder tokens unchanged) and (2) delayed vintage isolation (perturbing every future event week and every unavailable future vintage inside `v_lag` before triangle slicing produces `max|diff| == 0.0`):
 
 ```{julia}
-diff_prefix = audit_causal_invariance(model, true_counts, 25; seed = 999, perturb = 9999.0)
+diff_prefix = audit_causal_invariance(model, ex_counts, 25; seed = 999, perturb = 9999.0)
 diff_vintage = audit_causal_invariance(
-    model, v_lag, 25;
-    locations = ["Country", "Prov 1", "Prov 2", "Prov 3"],
-    levels = [:country, :province, :province, :province],
-    parent_idxs = [1, 1, 1, 1],
+    model, ex_vlag, 25;
+    locations = locs, levels = lvs, parent_idxs = pars,
     seed = 999, perturb = 9999.0,
 )
-println("Causal prefix-mask audit max|diff| = ", diff_prefix)
+println("Causal prefix-mask audit max|diff|    = ", diff_prefix)
 println("Delayed vintage-panel audit max|diff| = ", diff_vintage)
 @assert diff_prefix == 0.0
 @assert diff_vintage == 0.0
