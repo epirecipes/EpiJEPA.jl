@@ -11,6 +11,14 @@ const H_NORM_VEC = Float32[Float32(h / 5.0) for h in HORIZONS]
 # ==============================================================================
 # 1. MultiPathogenJEPA Backbone (`:universal` — Experiment 18 / 20 Champion)
 # ==============================================================================
+"""
+    MultiPathogenJEPA(; d_model=64, d_latent_u=16, n_heads=4)
+
+Universal smooth-archetype multi-pathogen JEPA world-model backbone (`:universal`), combining
+[`MultiDepthTemporalEncoder`](@ref), 2-layer cross-location graph attention,
+[`AutoregressiveHorizonPredictor`](@ref), [`CompleteWeekTargetEncoder`](@ref), and variational
+latent modulation.
+"""
 struct MultiPathogenJEPA{TE,G1,G2,GG,GN,TGT,AR,VP,PR,PO,UN,UD,PP} <: LuxCore.AbstractLuxContainerLayer{(
     :temporal_enc, :graph1, :graph2, :graph_gate, :graph_norm,
     :target_enc, :ar_pred, :vis_pred, :prior_net, :post_net,
@@ -133,6 +141,13 @@ end
 # ==============================================================================
 # 2. RegimeMoEJEPA Backbone (`:moe` — Experiment 19 4-Expert FiLM MoE)
 # ==============================================================================
+"""
+    RegimeMoEJEPA(; d_model=64, d_latent_u=16, n_heads=4)
+
+Four-expert FiLM regime-routed Mixture-of-Experts JEPA world-model backbone (`:moe`) conditioned
+on scale-invariant settled-dynamics tokens ([`compute_settled_dyn_stats`](@ref)) and optional
+textbook pathogen prompts (`make_prompt_matrix`).
+"""
 struct RegimeMoEJEPA{TE,G1,G2,GG,GN,RT,TGT,AR,VP,PR,PO,UN,UD,PP} <: LuxCore.AbstractLuxContainerLayer{(
     :temporal_enc, :graph1, :graph2, :graph_gate, :graph_norm, :router_net,
     :target_enc, :ar_pred, :vis_pred, :prior_net, :post_net,

@@ -65,6 +65,13 @@ function (m::MultiHeadAttentionLux)((x_q, x_kv), ps, st)
     return out, (q_proj = st_q, k_proj = st_k, v_proj = st_v, out_proj = st_o)
 end
 
+"""
+    TransformerBlockLux(d_model, n_heads; ffn_mult=3, causal=false, dropout=0.1f0)
+
+Pre-LayerNorm multi-head self-attention transformer block with `erf`-based GELU feed-forward
+network, supporting both causal temporal encoding (`causal = true`) and bidirectional / spatial
+graph attention (`causal = false`).
+"""
 struct TransformerBlockLux{N1,A,D1,N2,F,D2} <: LuxCore.AbstractLuxContainerLayer{(:norm1, :attn, :drop1, :norm2, :ffn, :drop2)}
     norm1::N1
     attn::A
@@ -96,6 +103,12 @@ function (b::TransformerBlockLux)(x, ps, st)
     return x1 .+ fd, (norm1 = st_n1, attn = st_a, drop1 = st_d1, norm2 = st_n2, ffn = st_f, drop2 = st_d2)
 end
 
+"""
+    CrossAttentionBlockLux(d_model, n_heads; ffn_mult=3, dropout=0.1f0)
+
+Pre-LayerNorm transformer decoder block applying query self-attention, cross-attention over
+encoded context memory, and an `erf`-GELU feed-forward network.
+"""
 struct CrossAttentionBlockLux{N1,SA,D1,N2,CA,D2,N3,F,D3} <: LuxCore.AbstractLuxContainerLayer{(:norm1, :self_attn, :drop1, :norm2, :cross_attn, :drop2, :norm3, :ffn, :drop3)}
     norm1::N1
     self_attn::SA

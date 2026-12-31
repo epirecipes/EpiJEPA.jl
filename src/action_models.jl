@@ -448,6 +448,13 @@ end
 # ==============================================================================
 # 4. Stage 1 & Stage 2 Losses (Stein LogDet SACReg + Counterfactual Contrasts)
 # ==============================================================================
+"""
+    action_elbo_loss(m::ActionEpiJEPA, x_uni, act_hist, act_plans, y_tfeats, levels, eps_u, ps, st; kwargs...)
+
+Stage 1 self-supervised ELBO for [`ActionEpiJEPA`](@ref), combining multi-branch latent prediction,
+paired counterfactual latent contrast across `J` plans, free-bits KL, V-JEPA 2.1 multi-depth
+consistency, Stein LogDet [`scale_balanced_sacreg`](@ref), and physical-state probes.
+"""
 function action_elbo_loss(
     m::ActionEpiJEPA,
     x_uni::Array{Float32,4},       # (22, 16, K, B)
@@ -522,6 +529,13 @@ function action_elbo_loss(
     return total, st_new
 end
 
+"""
+    counterfactual_proper_loss(delta_mu, sigma_obs, y_true, log_anchor, lv_oh, z_raw, t_scale_now, ps; paired_contrast_weight=0.65f0)
+
+Stage 2 CRN-coupled proper scoring loss across `J` counterfactual intervention plans combining
+23-quantile log-scale & anchor-normalized WIS, `M × M` Energy Score, 11-range Soft-PIT, and
+paired what-if effect contrast loss against the baseline (`j = 1`) arm.
+"""
 function counterfactual_proper_loss(
     delta_mu::Array{Float32,4},     # (9, M, J, N)
     sigma_obs::Array{Float32,4},    # (9, M, J, N)

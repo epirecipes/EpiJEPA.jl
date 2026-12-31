@@ -40,6 +40,7 @@ makedocs(;
         "Guides" => [
             "Architecture & Lux.jl Design" => "guide_architecture.md",
             "Multi-Pathogen Zero-Shot Principles" => "guide_multipathogen.md",
+            "Building Your Own JEPA & Custom Simulator" => "guide_custom_jepa.md",
         ],
         "Vignettes" => "vignettes.md",
         "API Reference" => "api.md",

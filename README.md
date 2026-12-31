@@ -56,6 +56,8 @@ plot(fc; location = 1, truth = truth[:, 1])
 
 ## Documentation & Vignettes
 
+Full documentation (including architecture guides, **Building Your Own JEPA & Custom Simulator**, API reference, and all 5 rendered vignettes) is published at https://epirecip.es/EpiJEPA.jl/dev/.
+
 Executable Quarto vignettes live in `vignettes/` and are bundled into the `Documenter.jl` site (`docs/make.jl`):
 1. `01_getting_started.qmd` — Synthetic pretraining, `Lux.jl` architecture, probabilistic fan plots, and proper scoring.
 2. `02_reporting_triangles_nowcasting.qmd` — Right-truncated reporting triangles, outage resilience, and causal invariance auditing.
