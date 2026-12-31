@@ -12,7 +12,9 @@ Short-horizon (`16w → 4w`) epidemic models track immediate growth and reportin
 Extending Epi-JEPA to `104w → 26w` surfaces two key architectural and statistical principles implemented in `EpiJEPA.jl`:
 
 1. **Multi-Scale Context Compression + Direct Fourier Cross-Attention (`MultiModalSeasonalJEPA`, `SeasonalFourierPredictor`):** Compresses 2 full years (`104` weeks) of multi-stream history into `24` structured tokens (`12` coarse 8-week seasonal blocks covering weeks `-104..-9` + `12` fine 1-week tokens covering weeks `-12..-1`), applies cross-location spatial attention, and queries all `26` future weeks in parallel via annual/semi-annual Fourier horizon embeddings—avoiding 26-step autoregressive error drift.
-2. **Closing the Long-Horizon Shock-Prior Tax (`StreamGatedPeakReadout` + Stream-Aligned Modality Dropout):** When an unconditioned synthetic training library contains frequent off-season `Variant-Wave` shocks and drops the genomic variant stream indiscriminately, a model deployed **cases-only** (`has_var = 0`) learns to hedge against an unseen off-season surge by inflating its upper prediction intervals. Pairing **stream-aligned dropout** (keeping genomic variant frequency observable on `Variant-Wave` trees while dropping wastewater randomly across all regimes for outage resilience) with a **zero-initialized, volatility-anchored residual readout** over strictly causal Level-Anchored Seasonal Climatology (`compute_causal_seasonal_base_and_spread`) eliminates that tax while retaining full multi-stream early warning when biomarkers are present.
+2. **Closing the Shock-Prior Tax & Endemic Variant-Turnover Mismatch (`StreamGatedPeakReadout` + Cross-Modal Neutral-vs-Escape Prior):**
+   - Dropping genomic variant streams indiscriminately on `Variant-Wave` trees causes a cases-only model (`has_var = 0`) to inflate upper prediction intervals. Conversely, pairing *every* rising synthetic variant with a catastrophic surge causes false megawave alarms on real-world endemic pathogens where sublineages turn over continuously without virgin-soil shocks.
+   - `simulate_long_horizon_dataset(; cross_modal_prior = true, stream_aligned = true)` resolves both by combining **neutral/mild-drift endemic lineage turnover** (~55% of smooth trees) with **moderate-to-strong immune-escape waves** (`regime == 3`), post-pandemic secular amplitude decay, and **biomarker-aware shrinkage** (`no_bio = (1 - has_ww)(1 - has_var)`) over a zero-initialized, volatility-anchored residual readout (`StreamGatedPeakReadout`). Multi-lineage genomic feeds map directly into Stream 3 without hardcoded variant names via `compute_causal_novel_variant`.
 
 ```{julia}
 using EpiJEPA
@@ -32,14 +34,26 @@ gr()
 - **Stream 3 (`variant`):** Genomic sequencing frequency `p_var(t) ∈ [0, 1]` (Binomial sequencing noise + 12% missingness) providing early warning before immune-escape clinical resurgence.
 
 ```{julia}
-ds_aligned   = simulate_long_horizon_dataset(; n_trees = 24, seed = 2026, stream_aligned = true,  modality_dropout = true)
-ds_unaligned = simulate_long_horizon_dataset(; n_trees = 24, seed = 2026, stream_aligned = false, modality_dropout = true)
-ds_test      = simulate_long_horizon_dataset(; n_trees = 12, seed = 8888, modality_dropout = false)
+ds_aligned   = simulate_long_horizon_dataset(; n_trees = 24, seed = 2026, stream_aligned = true,  cross_modal_prior = true,  modality_dropout = true)
+ds_unaligned = simulate_long_horizon_dataset(; n_trees = 24, seed = 2026, stream_aligned = false, cross_modal_prior = false, modality_dropout = true)
+ds_test      = simulate_long_horizon_dataset(; n_trees = 12, seed = 8888, cross_modal_prior = true, modality_dropout = false)
 
 println("Multi-scale token tensor : ", size(ds_aligned.x_tok), "  (22 feats, 24 tokens, 8 nodes, trees)")
 println("Future target tensor     : ", size(ds_aligned.y_fut), "  (26 weeks, 8 nodes, trees)")
 println("Paired evaluation views  : ", collect(keys(ds_test.views)))
 println("Test regime counts       : ", [(LONG_REGIME_NAMES[r], count(==(r), ds_test.regimes)) for r in 1:4])
+
+# Zero-label strictly causal emerging-variant tracker on a synthetic 2-lineage sweep
+lin_demo = zeros(Float64, 2, 1, 60)
+for t in 1:60
+    p_new = 1.0 / (1.0 + exp(-0.30 * (t - 36)))
+    lin_demo[1, 1, t] = 1.0 - p_new
+    lin_demo[2, 1, t] = p_new
+end
+p_nov = compute_causal_novel_variant(lin_demo; lookback = 16, thresh = 0.05)
+println("Causal p_novel(t) sweep  : wk30=", round(p_nov[1, 30]; digits = 3),
+        ", wk38=", round(p_nov[1, 38]; digits = 3), ", wk46=", round(p_nov[1, 46]; digits = 3),
+        ", wk58 (post-novelty)=", round(p_nov[1, 58]; digits = 3))
 ```
 
 ## 2. Fitting `StreamGated-Residual-JEPA` vs Matched Controls

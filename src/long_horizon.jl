@@ -372,11 +372,57 @@ function compute_causal_seasonal_base_and_spread(cases_ctx::AbstractArray{<:Real
     return mu_out, sig_out
 end
 
+"""
+    compute_causal_novel_variant(lineage_shares::AbstractArray{<:Real,3};
+                                 lookback::Int=16, thresh::Float64=0.05) -> Matrix{Float64}
+
+Transform a multi-lineage genomic surveillance tensor `lineage_shares` of shape `(L, K, T)`
+(proportions in `[0, 1]` across `L` lineages, `K` locations, and `T` weekly time steps; `NaN` for
+missing weeks) into a strictly causal, zero-label single-channel emerging-variant series `(K, T)`:
+
+```math
+p_{\\text{novel}}(k, t) = \\sum_{\\ell:\\, p_\\ell(k, t - \\text{lookback}) < \\text{thresh}} p_\\ell(k, t)
+```
+
+Weeks `t <= lookback` or weeks lacking finite shares at either `t` or `t - lookback` return `NaN`.
+Uses strictly historical observations `<= t` with zero future lookahead and no hardcoded lineage names.
+"""
+function compute_causal_novel_variant(
+    lineage_shares::AbstractArray{<:Real,3};
+    lookback::Int = 16,
+    thresh::Float64 = 0.05,
+)
+    L, K, T = size(lineage_shares)
+    lookback >= 1 || throw(ArgumentError("lookback must be >= 1 (got $lookback)"))
+    out = fill(NaN, K, T)
+    for k in 1:K, t in (lookback + 1):T
+        cur = @view lineage_shares[:, k, t]
+        past = @view lineage_shares[:, k, t - lookback]
+        if any(isfinite, cur) && any(isfinite, past)
+            s = 0.0
+            for l in 1:L
+                v_c = Float64(cur[l])
+                v_p = Float64(past[l])
+                if isfinite(v_c) && v_c > 0.0 && (!isfinite(v_p) || v_p < thresh)
+                    s += v_c
+                end
+            end
+            out[k, t] = clamp(s, 0.0, 1.0)
+        end
+    end
+    return out
+end
+
 # ==============================================================================
 # 2. Multi-Year (104w -> 26w) Multi-Stream Outbreak Simulator
 # ==============================================================================
 
-function _simulate_multiyear_tree(rng::AbstractRNG, nat_scale::Float64, regime::Int)
+function _simulate_multiyear_tree(
+    rng::AbstractRNG,
+    nat_scale::Float64,
+    regime::Int;
+    cross_modal_prior::Bool = true,
+)
     warmup = 8
     total_w = warmup + CTX_LONG + H_LONG  # 138
     t_origin = warmup + CTX_LONG          # 112 (context is 9..112, forecast is 113..138)
@@ -391,20 +437,80 @@ function _simulate_multiyear_tree(rng::AbstractRNG, nat_scale::Float64, regime::
     lead_ww = rand(rng, (1, 2, 3))
 
     peak_w = 52.0 * rand(rng)
-    has_variant = (regime == 3) || (regime == 1 && rand(rng) < 0.15)
     p_var_nat = zeros(Float64, T_lat)
     var_boost = zeros(Float64, T_lat)
-    if has_variant
-        t_mid = Float64(t_origin) + 1.0 + 13.0 * rand(rng)
-        slope = 0.24 + 0.24 * rand(rng)
-        v_strength = 0.32 + 0.33 * rand(rng)
-        for t in 1:T_lat
-            pv = 1.0 / (1.0 + exp(-clamp(slope * (t - t_mid), -20.0, 20.0)))
-            p_var_nat[t] = pv
-            if pv > 0.01
-                dp = pv * (1.0 - pv) * slope
-                var_boost[t] = v_strength * (0.60 * pv + 1.8 * dp)
+    is_escape = false
+    has_neutral_turnover = false
+
+    if cross_modal_prior
+        # Exp 23b Cross-Modal Neutral-vs-Escape Prior:
+        # Both neutral endemic sublineage turnover (~55% of non-escape trees) AND moderate-to-strong
+        # immune-escape waves (regime == 3) produce rising p_var trajectories, preventing spurious
+        # p_var -> megawave shortcuts and forcing cross-modal corroboration with leading wastewater!
+        is_escape = (regime == 3)
+        has_neutral_turnover = (!is_escape) && (rand(rng) < 0.55)
+        if is_escape
+            t_hist_mid = 35.0 + 40.0 * rand(rng)
+            sl_h = 0.18 + 0.16 * rand(rng)
+            t_mid = Float64(t_origin) + 1.0 + 11.0 * rand(rng)
+            slope = 0.20 + 0.22 * rand(rng)
+            v_strength = 0.16 + 0.22 * rand(rng)
+            for t in 1:T_lat
+                p_cur = 1.0 / (1.0 + exp(-clamp(slope * (t - t_mid), -20.0, 20.0)))
+                p_old = 1.0 / (1.0 + exp(-clamp(slope * (t - 18.0 - t_mid), -20.0, 20.0)))
+                p_h = 1.0 / (1.0 + exp(-clamp(sl_h * (t - t_hist_mid), -20.0, 20.0)))
+                p_h_old = 1.0 / (1.0 + exp(-clamp(sl_h * (t - 18.0 - t_hist_mid), -20.0, 20.0)))
+                p_var_nat[t] = clamp(max(p_cur * (1.0 - 0.7 * p_old), 0.85 * p_h * (1.0 - 0.8 * p_h_old)), 0.0, 0.98)
+                if p_cur > 0.02
+                    dp = p_cur * (1.0 - p_cur) * slope
+                    var_boost[t] = v_strength * (0.45 * p_cur + 1.6 * dp)
+                end
             end
+        elseif has_neutral_turnover
+            n_sweeps = rand(rng, 2:4)
+            mids = sort!(Float64[20.0 + (T_lat - 24.0) * rand(rng) for _ in 1:n_sweeps])
+            slopes = Float64[0.16 + 0.20 * rand(rng) for _ in 1:n_sweeps]
+            mild_boost = 0.07 * rand(rng)
+            for t in 1:T_lat
+                pv_sum = 0.0
+                for j in 1:n_sweeps
+                    pc = 1.0 / (1.0 + exp(-clamp(slopes[j] * (t - mids[j]), -20.0, 20.0)))
+                    po = 1.0 / (1.0 + exp(-clamp(slopes[j] * (t - 18.0 - mids[j]), -20.0, 20.0)))
+                    pv_sum += pc * (1.0 - 0.75 * po)
+                end
+                pv = clamp(pv_sum, 0.0, 0.96)
+                p_var_nat[t] = pv
+                var_boost[t] = mild_boost * pv * (1.0 - pv)
+            end
+        end
+        has_variant = is_escape || has_neutral_turnover
+    else
+        # Exp 22/22b binary variant-shock prior (kept for ablation comparison)
+        is_escape = (regime == 3) || (regime == 1 && rand(rng) < 0.15)
+        has_variant = is_escape
+        if is_escape
+            t_mid = Float64(t_origin) + 1.0 + 13.0 * rand(rng)
+            slope = 0.24 + 0.24 * rand(rng)
+            v_strength = 0.32 + 0.33 * rand(rng)
+            for t in 1:T_lat
+                pv = 1.0 / (1.0 + exp(-clamp(slope * (t - t_mid), -20.0, 20.0)))
+                p_var_nat[t] = pv
+                if pv > 0.01
+                    dp = pv * (1.0 - pv) * slope
+                    var_boost[t] = v_strength * (0.60 * pv + 1.8 * dp)
+                end
+            end
+        end
+    end
+
+    # Optional post-pandemic secular amplitude decay (22% of trees under cross_modal_prior)
+    amp_env = ones(Float64, T_lat)
+    if cross_modal_prior && rand(rng) < 0.22
+        decay_factor = 0.32 + 0.30 * rand(rng)
+        t_trans = 35.0 + 40.0 * rand(rng)
+        for t in 1:T_lat
+            w_d = 1.0 / (1.0 + exp(-(t - t_trans) / 10.0))
+            amp_env[t] = (1.0 - w_d) + decay_factor * w_d
         end
     end
 
@@ -413,24 +519,24 @@ function _simulate_multiyear_tree(rng::AbstractRNG, nat_scale::Float64, regime::
     W_ww = fill(NaN, K_LONG, total_w)
     V_obs = fill(NaN, K_LONG, total_w)
 
-    if regime == 1       # Annual seasonal respiratory
-        seas_amp = 0.28 + 0.30 * rand(rng)
-        seas_harm2 = -0.12 + 0.26 * rand(rng)
+    if regime == 1       # Annual seasonal respiratory (plus biannual harmonics under cross_modal_prior)
+        seas_amp = (cross_modal_prior ? 0.26 : 0.28) + 0.30 * rand(rng)
+        seas_harm2 = cross_modal_prior ? (-0.14 + 0.32 * rand(rng)) : (-0.12 + 0.26 * rand(rng))
         wane_base = 0.012 + 0.020 * rand(rng)
         s0_frac = 0.55 + 0.30 * rand(rng)
     elseif regime == 2   # Biennial / multi-year childhood cycles
-        seas_amp = 0.32 + 0.30 * rand(rng)
+        seas_amp = (cross_modal_prior ? 0.30 : 0.32) + 0.30 * rand(rng)
         seas_harm2 = -0.10 + 0.25 * rand(rng)
         wane_base = 0.004 + 0.007 * rand(rng)
         s0_frac = 0.45 + 0.33 * rand(rng)
     elseif regime == 3   # Variant-driven immune-escape resurgence
         seas_amp = 0.14 + 0.20 * rand(rng)
-        seas_harm2 = -0.06 + 0.14 * rand(rng)
+        seas_harm2 = cross_modal_prior ? (-0.08 + 0.22 * rand(rng)) : (-0.06 + 0.14 * rand(rng))
         wane_base = 0.010 + 0.015 * rand(rng)
-        s0_frac = 0.45 + 0.27 * rand(rng)
+        s0_frac = (cross_modal_prior ? 0.48 : 0.45) + 0.26 * rand(rng)
     else                 # Endemic / slow secular drift
         seas_amp = 0.05 + 0.13 * rand(rng)
-        seas_harm2 = 0.0
+        seas_harm2 = cross_modal_prior ? (-0.06 + 0.16 * rand(rng)) : 0.0
         wane_base = 0.018 + 0.022 * rand(rng)
         s0_frac = 0.60 + 0.28 * rand(rng)
     end
@@ -445,6 +551,8 @@ function _simulate_multiyear_tree(rng::AbstractRNG, nat_scale::Float64, regime::
 
     biennial_phase = 2.0 * pi * rand(rng)
     biennial_amp = regime == 2 ? (0.16 + 0.16 * rand(rng)) : 0.0
+    esc_s_coeff = cross_modal_prior ? 0.14 : 0.28
+    s_cap = cross_modal_prior ? 1.50 : 1.55
 
     for r_i in 2:K_LONG
         r_sc = max(2.0, nat_scale * reg_shares[r_i - 1])
@@ -466,10 +574,10 @@ function _simulate_multiyear_tree(rng::AbstractRNG, nat_scale::Float64, regime::
                    seas_harm2 * cos(4.0 * pi * (wk_r - peak_w) / 52.1775)
             bien = biennial_amp * cos(2.0 * pi * (t - 1) / 104.355 + biennial_phase)
             r_dev = 0.78 * r_dev + 0.035 * randn(rng)
-            eff_S = min(N_r, S_r + (has_variant ? 0.28 * N_r * p_var_nat[t] : 0.0))
+            eff_S = min(N_r, S_r + (is_escape ? esc_s_coeff * N_r * p_var_nat[t] : 0.0))
             s_ratio = eff_S / max(N_r * s0_frac, 1.0)
             log_rt = clamp(seas + bien + sec_drift * (t - 61) + yr_jitter[t] + r_dev + var_boost[t], -0.85, 0.85)
-            rt = exp(log_rt) * clamp(s_ratio, 0.20, 1.55)
+            rt = exp(log_rt) * clamp(s_ratio, 0.20, s_cap)
             lam = 0.55 * I_lat[r_i, t - 1] + 0.30 * I_lat[r_i, t - 2] + 0.15 * I_lat[r_i, t - 3]
             mu = min(rt * lam + imp_r, cap_y)
             y_lat = min(_sample_negbin_crn(rand(rng), mu, disp_k), floor(0.55 * eff_S + 1.0))
@@ -477,9 +585,10 @@ function _simulate_multiyear_tree(rng::AbstractRNG, nat_scale::Float64, regime::
             S_r = clamp(S_r - y_lat + wane_r * (N_r - S_r), 1.0, N_r)
         end
 
+        I_eff = I_lat[r_i, :] .* amp_env
         # Stream 1: Clinical cases
         for t in 1:total_w
-            mu_c = 0.82 * I_lat[r_i, t] + 0.18 * I_lat[r_i, max(1, t - 1)]
+            mu_c = 0.82 * I_eff[t] + 0.18 * I_eff[max(1, t - 1)]
             Y_cases[r_i, t] = _sample_negbin_crn(rand(rng), mu_c, disp_k * 1.4)
         end
 
@@ -488,7 +597,7 @@ function _simulate_multiyear_tree(rng::AbstractRNG, nat_scale::Float64, regime::
         ww_noise_sd = 0.10 + 0.14 * rand(rng)
         for t in 1:total_w
             if rand(rng) >= 0.10
-                lat_ahead = 0.70 * I_lat[r_i, t + lead_ww] + 0.30 * I_lat[r_i, t + lead_ww - 1]
+                lat_ahead = 0.70 * I_eff[t + lead_ww] + 0.30 * I_eff[t + lead_ww - 1]
                 W_ww[r_i, t] = max(0.0, ww_gain * (lat_ahead + 0.5) * exp(ww_noise_sd * randn(rng)))
             end
         end
@@ -537,6 +646,7 @@ function _simulate_multiyear_tree(rng::AbstractRNG, nat_scale::Float64, regime::
         woy_ctx = woy_all[ctx_rng],
         regime = regime,
         has_variant = has_variant ? 1 : 0,
+        is_escape = is_escape ? 1 : 0,
         lead_ww = lead_ww,
     )
 end
@@ -544,17 +654,20 @@ end
 """
     simulate_long_horizon_dataset(; n_trees::Int=280, seed::Int=2026,
                                   stream_aligned::Bool=true,
+                                  cross_modal_prior::Bool=true,
                                   modality_dropout::Bool=true) -> LongHorizonDataset
 
 Generate a multi-year (`104w -> 26w`) 8-node multi-stream synthetic dataset across four regimes:
 `1 = Annual Seasonal`, `2 = Biennial Cycle`, `3 = Variant Wave`, `4 = Endemic / Drift`.
 
-- `modality_dropout = true, stream_aligned = true` (default): keeps genomic variant surveillance
-  observable on `Variant Wave` trees while randomly dropping wastewater (`62%`) everywhere and
-  dropping variant (`50%`) on smooth regimes, eliminating the off-season shock-prior tax during
-  zero-shot cases-only transfer.
+- `cross_modal_prior = true, stream_aligned = true` (default — Experiment 23b): simulates BOTH
+  neutral/mild-drift endemic lineage turnover (`~55%` of smooth trees) AND moderate-to-strong
+  immune-escape waves (`regime == 3`), plus optional post-pandemic secular amplitude decay (`22%`),
+  preventing spurious `p_var → megawave` shortcuts on continuous real-world endemic variant turnover
+  while keeping genomic surveillance observable on escape waves and `65%` of neutral-turnover trees.
+- `cross_modal_prior = false, stream_aligned = true`: Experiment 22b stream-aligned binary variant prior.
 - `modality_dropout = true, stream_aligned = false`: independent modality dropout across all regimes
-  (for reproducing the unaligned shock-prior ablation).
+  (reproducing the Experiment 22 unaligned shock-prior ablation).
 - `modality_dropout = false`: evaluation mode populating all 5 paired modality views
   (`:cases_only`, `:cases_ww`, `:cases_var`, `:all_streams`, `:ww_outage`) with shared ground truth.
 """
@@ -562,6 +675,7 @@ function simulate_long_horizon_dataset(;
     n_trees::Int = 280,
     seed::Int = 2026,
     stream_aligned::Bool = true,
+    cross_modal_prior::Bool = true,
     modality_dropout::Bool = true,
 )
     rng = MersenneTwister(seed)
@@ -581,20 +695,32 @@ function simulate_long_horizon_dataset(;
         end
     end
 
-    reg_probs = (modality_dropout && stream_aligned) ? (0.34, 0.58, 0.80) : (0.32, 0.56, 0.84)
+    reg_probs = if modality_dropout && cross_modal_prior && stream_aligned
+        (0.36, 0.58, 0.78)
+    elseif modality_dropout && stream_aligned
+        (0.34, 0.58, 0.80)
+    else
+        (0.32, 0.56, 0.84)
+    end
 
     for ti in 1:n_trees
         u_r = rand(rng)
         reg = u_r < reg_probs[1] ? 1 : (u_r < reg_probs[2] ? 2 : (u_r < reg_probs[3] ? 3 : 4))
         regimes[ti] = reg
         nat_scale = exp(log(50.0) + rand(rng) * (log(50000.0) - log(50.0)))
-        st = _simulate_multiyear_tree(rng, nat_scale, reg)
+        st = _simulate_multiyear_tree(rng, nat_scale, reg; cross_modal_prior = cross_modal_prior)
         has_var_arr[ti] = st.has_variant
         cases_ctx_all[:, :, ti] .= Float32.(st.cases_ctx)
 
         if modality_dropout
-            use_ww = rand(rng) < 0.62
-            use_var = stream_aligned ? (st.has_variant == 1 ? true : (rand(rng) < 0.50)) : (rand(rng) < 0.62)
+            use_ww = rand(rng) < (cross_modal_prior ? 0.65 : 0.62)
+            use_var = if stream_aligned && cross_modal_prior
+                st.is_escape == 1 ? true : (st.has_variant == 1 ? (rand(rng) < 0.65) : (rand(rng) < 0.30))
+            elseif stream_aligned
+                st.has_variant == 1 ? true : (rand(rng) < 0.50)
+            else
+                rand(rng) < 0.62
+            end
             use_cal = rand(rng) < (stream_aligned ? 0.90 : 0.85)
             xt, la, fw = build_multiscale_features(
                 st.cases_ctx;
@@ -1119,12 +1245,13 @@ end
 """
     long_horizon_proper_loss(r::StreamGatedPeakReadout, delta_mu, sigma_obs, m_shift,
                              y_fut, log_anchor, is_root, has_var_node, z_raw, ps;
-                             shrink_weight=0.015f0)
+                             has_ww_node=nothing, shrink_weight=0.015f0)
 
 26-week proper scoring loss combining 23-quantile log-scale & anchor-normalized WIS, exact
 `M × M` 26-week Energy Score, 11-range Soft-PIT calibration, 26-week Peak-Height 23-quantile
 pinball loss, prominence-weighted differentiable Peak-Timing smooth L1, and (for stream-gated
-readouts) mild L2 shrinkage toward climatology when genomic variant surveillance is absent.
+readouts) mild L2 shrinkage toward climatology when leading biomarkers are absent
+(`(1 - has_ww) * (1 - has_var)` when `has_ww_node` is provided, or `1 - has_var` otherwise).
 """
 function long_horizon_proper_loss(
     r::StreamGatedPeakReadout,
@@ -1137,6 +1264,7 @@ function long_horizon_proper_loss(
     has_var_node::Vector{Float32},  # (N,)
     z_raw::Array{Float32,3},        # (26, M, N)
     ps;
+    has_ww_node::Union{Nothing,Vector{Float32}} = nothing,
     shrink_weight::Float32 = 0.015f0,
 )
     H, M, N = size(delta_mu)
@@ -1199,8 +1327,8 @@ function long_horizon_proper_loss(
 
     total = pin_l + 0.30f0 * pin_n + 0.08f0 * es_loss + 0.40f0 * pit_loss + 0.35f0 * peak_h_loss + 0.40f0 * peak_t_loss
     if r.stream_gated && shrink_weight > 0.0f0
-        no_var_w = reshape(1.0f0 .- has_var_node, 1, 1, N)
-        shrink = mean(no_var_w .* (m_shift .^ 2))
+        no_bio = isnothing(has_ww_node) ? (1.0f0 .- has_var_node) : ((1.0f0 .- has_ww_node) .* (1.0f0 .- has_var_node))
+        shrink = mean(reshape(no_bio, 1, 1, N) .* (m_shift .^ 2))
         total = total + shrink_weight * shrink
     end
     return total
@@ -1282,6 +1410,7 @@ function fit_long_horizon_epijepa(ds::LongHorizonDataset, config::LongHorizonCon
                 sgb = reshape(sig_all[:, :, idx], H_LONG, K * bs_t)
                 xf = reshape(xb, N_MS_FEATS, N_MS_TOKENS, K * bs_t)
                 is_r = vec(xf[22, end, :])
+                hw = config.biomarker_aware_shrink ? Float32[mean(@view xf[11, (N_MS_TOKENS - 3):N_MS_TOKENS, n]) > 0.25f0 ? 1.0f0 : 0.0f0 for n in 1:(K * bs_t)] : nothing
                 hv = Float32[mean(@view xf[14, (N_MS_TOKENS - 3):N_MS_TOKENS, n]) > 0.25f0 ? 1.0f0 : 0.0f0 for n in 1:(K * bs_t)]
 
                 noise = randn(rng, Float32, N_MS_FEATS, N_MS_TOKENS, K * bs_t)
@@ -1301,7 +1430,7 @@ function fit_long_horizon_epijepa(ds::LongHorizonDataset, config::LongHorizonCon
                     )
                     l = long_horizon_proper_loss(
                         readout, dmu, sig, msh, yfb, anb, is_r, hv, z_raw, p.ro;
-                        shrink_weight = config.shrink_weight,
+                        has_ww_node = hw, shrink_weight = config.shrink_weight,
                     )
                     return l, (st_b2, st_r1)
                 end
@@ -1419,6 +1548,7 @@ function fit_long_horizon_epijepa(ds::LongHorizonDataset, config::LongHorizonCon
             clb = Clf[:, idx]
             sgb = Sgf[:, idx]
             is_r = vec(xb[22, end, :])
+            hw = config.biomarker_aware_shrink ? Float32[mean(@view xb[11, (N_MS_TOKENS - 3):N_MS_TOKENS, n]) > 0.25f0 ? 1.0f0 : 0.0f0 for n in 1:bs_h] : nothing
             hv = Float32[mean(@view xb[14, (N_MS_TOKENS - 3):N_MS_TOKENS, n]) > 0.25f0 ? 1.0f0 : 0.0f0 for n in 1:bs_h]
 
             eps_h = randn(rng, Float32, config.d_latent_u, half_m, bs_h)
@@ -1438,7 +1568,7 @@ function fit_long_horizon_epijepa(ds::LongHorizonDataset, config::LongHorizonCon
                 )
                 l = long_horizon_proper_loss(
                     readout, dmu, sig, msh, yfb, ab, is_r, hv, z_raw, p;
-                    shrink_weight = config.shrink_weight,
+                    has_ww_node = hw, shrink_weight = config.shrink_weight,
                 )
                 return l, st_r
             end

@@ -392,20 +392,40 @@ using EpiJEPA
         @test size(xt_cases) == (N_MS_FEATS, N_MS_TOKENS, 4)
         @test all(xt_cases[9:14, :, :] .== 0.0f0) && all(fw_nocal .== -1.0f0)
 
-        # 7b. Strictly causal Level-Anchored Climatology mean & volatility ramp
+        # 7b. Strictly causal Level-Anchored Climatology mean & volatility ramp + causal novel-variant tracker
         mu_cl, sig_cl = compute_causal_seasonal_base_and_spread(cases_120[:, 1:CTX_LONG])
         @test size(mu_cl) == (H_LONG, 4) && size(sig_cl) == (H_LONG, 4)
         @test all(isfinite, mu_cl) && all(s -> 0.05f0 <= s <= 1.30f0, sig_cl)
 
-        # 7c. Multi-year multi-stream simulator (stream-aligned train & 5-view paired test)
-        ds_tr = simulate_long_horizon_dataset(; n_trees = 4, seed = 402, stream_aligned = true, modality_dropout = true)
-        @test size(ds_tr.x_tok) == (N_MS_FEATS, N_MS_TOKENS, K_LONG, 4)
-        @test size(ds_tr.y_fut) == (H_LONG, K_LONG, 4)
-        @test size(ds_tr.cases_ctx) == (K_LONG, CTX_LONG, 4)
+        # Multi-lineage strict causal novelty tracker: lineage 2 sweeps from 0 -> 1 around t = 40
+        lin_shares = zeros(Float64, 2, 2, 60)
+        for t in 1:60
+            p2 = 1.0 / (1.0 + exp(-0.35 * (t - 40)))
+            lin_shares[1, :, t] .= 1.0 - p2
+            lin_shares[2, :, t] .= p2
+        end
+        p_nov = compute_causal_novel_variant(lin_shares; lookback = 16, thresh = 0.05)
+        @test size(p_nov) == (2, 60)
+        @test all(isnan, p_nov[:, 1:16])
+        @test p_nov[1, 40] > 0.45 && p_nov[1, 47] > 0.90 && p_nov[1, 60] < 0.05
+        # Strictly causal: perturbing t > 42 cannot alter p_nov[:, 1:42]
+        lin_pert = copy(lin_shares)
+        lin_pert[:, :, 43:60] .= 0.5
+        p_nov_pert = compute_causal_novel_variant(lin_pert; lookback = 16, thresh = 0.05)
+        @test p_nov_pert[:, 17:42] == p_nov[:, 17:42]
+
+        # 7c. Multi-year multi-stream simulator (Exp 23b cross-modal prior, Exp 22b binary prior & 5-view paired test)
+        ds_tr = simulate_long_horizon_dataset(; n_trees = 8, seed = 402, stream_aligned = true, cross_modal_prior = true, modality_dropout = true)
+        @test size(ds_tr.x_tok) == (N_MS_FEATS, N_MS_TOKENS, K_LONG, 8)
+        @test size(ds_tr.y_fut) == (H_LONG, K_LONG, 8)
+        @test size(ds_tr.cases_ctx) == (K_LONG, CTX_LONG, 8)
         @test all(y -> y >= 0.0f0 && y == floor(y), ds_tr.y_fut)
         @test isempty(ds_tr.views)
+        # Cross-modal prior emits neutral lineage turnover (has_variant == 1) on non-escape regimes too
+        ds_bin = simulate_long_horizon_dataset(; n_trees = 4, seed = 402, stream_aligned = true, cross_modal_prior = false, modality_dropout = true)
+        @test size(ds_bin.x_tok) == (N_MS_FEATS, N_MS_TOKENS, K_LONG, 4)
 
-        ds_te = simulate_long_horizon_dataset(; n_trees = 4, seed = 403, modality_dropout = false)
+        ds_te = simulate_long_horizon_dataset(; n_trees = 4, seed = 403, cross_modal_prior = true, modality_dropout = false)
         for v in MODALITY_VIEWS
             @test haskey(ds_te.views, v) && size(ds_te.views[v]) == size(ds_te.x_tok)
         end
@@ -444,10 +464,19 @@ using EpiJEPA
         hp4, _ = modulate_latents_paths(bb, zb, randn(rng, Float32, 8, 4, K_LONG * 2), ps_bb, LuxCore.testmode(st_bb))
         is_r = vec(xf[22, end, :])
         hv = zeros(Float32, K_LONG * 2)
+        hw_on = ones(Float32, K_LONG * 2)
+        hw_off = zeros(Float32, K_LONG * 2)
         yfb = reshape(ds_tr.y_fut[:, :, 1:2], H_LONG, K_LONG * 2)
+        # Biomarker-aware shrinkage: active WW disables no_bio penalty cleanly
+        msh_nz = fill(0.5f0, H_LONG, 4, K_LONG * 2)
+        dmu_tmp = zeros(Float32, H_LONG, 4, K_LONG * 2)
+        sig_tmp = fill(0.2f0, H_LONG, 4, K_LONG * 2)
+        l_nobio = long_horizon_proper_loss(ro, dmu_tmp, sig_tmp, msh_nz, yfb, anc_v, is_r, hv, z_raw, ps_ro; has_ww_node = hw_off, shrink_weight = 0.05f0)
+        l_withww = long_horizon_proper_loss(ro, dmu_tmp, sig_tmp, msh_nz, yfb, anc_v, is_r, hv, z_raw, ps_ro; has_ww_node = hw_on, shrink_weight = 0.05f0)
+        @test abs((l_nobio - l_withww) - 0.05f0 * 0.25f0) < 1e-5
         (lv_ro, _), back_ro = Zygote.pullback(ps_ro) do p
             dmu, sig, msh, st_r = forward_long_readout(ro, zc, hp4, xf, anc_v, ff, p, st_ro; base_clim_log = cl_2d, base_sig_h = sg_2d)
-            l = long_horizon_proper_loss(ro, dmu, sig, msh, yfb, anc_v, is_r, hv, z_raw, p)
+            l = long_horizon_proper_loss(ro, dmu, sig, msh, yfb, anc_v, is_r, hv, z_raw, p; has_ww_node = hw_off)
             return l, st_r
         end
         @test isfinite(lv_ro) && lv_ro > 0.0f0

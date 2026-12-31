@@ -456,6 +456,7 @@ Base.@kwdef struct LongHorizonConfig
     free_bits::Float32 = 0.10f0
     probe_weight::Float32 = 0.20f0
     shrink_weight::Float32 = 0.015f0
+    biomarker_aware_shrink::Bool = true
     grad_clip::Float32 = 1.0f0
     seed::Int = 42
     verbose::Bool = true

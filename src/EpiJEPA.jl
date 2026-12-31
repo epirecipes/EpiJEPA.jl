@@ -61,7 +61,7 @@ export CTX_LEN, HORIZONS, N_HORIZONS, N_UNI_FEATS, N_DYN_STATS, N_PROMPT_DIM, N_
        action_elbo_loss, counterfactual_proper_loss,
        fit_action_epijepa, forecast_counterfactuals, evaluate_counterfactuals,
        build_multiscale_features, compute_causal_seasonal_base, compute_causal_seasonal_base_and_spread,
-       simulate_long_horizon_dataset,
+       compute_causal_novel_variant, simulate_long_horizon_dataset,
        SeasonalFourierPredictor, MultiModalSeasonalJEPA, StreamGatedPeakReadout,
        forward_long_readout, long_horizon_elbo_loss, long_horizon_proper_loss,
        fit_long_horizon_epijepa, forecast_long_horizon, baseline_seasonal_climatology,
