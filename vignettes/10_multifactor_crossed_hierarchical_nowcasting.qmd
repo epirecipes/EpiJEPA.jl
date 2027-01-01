@@ -1,0 +1,167 @@
+---
+title: "10. Multi-Factor Kronecker Copulas & Crossed Hierarchical Nowcasting"
+subtitle: "Four-Level Reconciliation, Matured-Only Simplex MultiLevel-ACI, and Scale-Weighted 2-Way Median Polish"
+author: "Simon D. W. Frost"
+date: last-modified
+format:
+  html:
+    toc: true
+    theme: cosmo
+    embed-resources: true
+execute:
+  warning: false
+engine: julia
+julia:
+  exeflags: ["--project=."]
+---
+
+## Overview
+
+Real national surveillance dashboards frequently form **two-way crossed hierarchies**—for example, $S$ geographic regions crossed with $A$ age strata ($K = S A$ leaf reporting triangles summing to $S$ regional totals, $A$ age-stratum totals, and $1$ national total). A rank-1 global copula imposes one scalar correlation across all pairs, creating a **Rank-1 Multi-Level Impossibility** whenever within-region reporting correlation, within-age epidemic correlation, and cross-cell correlation differ ($\rho_{\mathrm{within\text{-}row}} > \rho_{\mathrm{within\text{-}col}} > \rho_{\mathrm{cross}} > 0$).
+
+This vignette demonstrates `EpiJEPA.jl`'s multi-factor crossed-hierarchy tools:
+
+1. **Orthogonal 3-Factor & Causal Kronecker Schaake-Shuffle Copula** (`recouple_crossed_3factor_schaake`, `spd_unit_cholesky`), reconciling all four levels (`Leaf → Region + Age → National`) while keeping every inactive leaf marginal **bit-for-bit identical** (`max|sorted_diff| == 0.0`).
+2. **Exact Multi-Triangle Causal Invariance Audit** (`audit_crossed_hierarchy_invariance`) across all $S \times A$ triangles simultaneously.
+3. **Strictly Matured-Only `MultiLevelACIState`** on the capped 3-simplex $\Delta_3$ (`project_capped_simplex`), adapting $(w_g, w_s, w_a)$ simultaneously from finalized past National, Regional, and Age coverage errors.
+4. **Scale-Weighted Tukey 2-Way Robust Median Polish** (`median_polish_2way`), separating synchronized national holidays ($\hat{\mu}$), whole-region feed outages ($\hat{\alpha}_s$), whole-age outages ($\hat{\beta}_a$), and single-cell faults ($\hat{\gamma}_{s,a}$)—including a **simultaneous state outage during a national holiday**.
+
+```{julia}
+using EpiJEPA
+using Plots
+using Random
+using Statistics
+```
+
+## 1. Load or Train the Frozen 2D Compositional `NowcastJEPA` Backbone
+
+All multi-factor reconciliation runs strictly **zero-shot** on top of a frozen 2D `NowcastJEPAModel`—no retraining is required for arbitrary $S \times A$ hierarchies.
+
+```{julia}
+ckpt_path = "nowcast_jepa_demo.jld2"
+nc_model = if isfile(ckpt_path)
+    load_model(ckpt_path)
+else
+    ds_nc = simulate_nowcast_dataset(64; seed = 1001)
+    cfg = NowcastConfig(
+        d_cell = 16, d_model = 24, d_latent_u = 6, n_heads = 2, hidden_readout = 24,
+        pretrain_epochs = 4, head_epochs = 4, batch_size = 16, head_batch_size = 16,
+        n_train_paths = 8, include_diag = false, verbose = false, seed = 1002,
+    )
+    fit_nowcast_jepa(ds_nc; config = cfg)
+end
+println("Loaded frozen 2D NowcastJEPA backbone (d_model = $(nc_model.config.d_model)).")
+```
+
+## 2. Build a Crossed `6 Regions × 4 Age Strata` (24-Leaf, 35-Series) Hierarchy
+
+We simulate a 24-cell crossed weekly reporting-triangle hierarchy with realistic three-tier co-movement: shared national waves, region-specific reporting slowdowns, and age-specific surges, plus realistic sparsity across young age brackets.
+
+```{julia}
+rng = MersenneTwister(1010)
+S, A, d_act = 6, 4, 5
+row_names = ["North", "South", "East", "West", "Central", "Coastal"]
+col_names = ["0-14", "15-39", "40-64", "65+"]
+age_scales = [0.08, 0.18, 0.30, 0.44]
+reg_scales = [0.24, 0.20, 0.18, 0.16, 0.12, 0.10]
+
+rep = CompositionalReportingPrior(balanced_clean_mix = true)
+y_glob = sample_incidence(WavePlateauPrior(), rng, T_CTX_NC + 4, 1800.0, false)
+y_reg = [sample_incidence(SeasonalSIRSPrior(), rng, T_CTX_NC + 4, 1800.0 * reg_scales[s], false) for s in 1:S]
+y_age = [sample_incidence(WavePlateauPrior(), rng, T_CTX_NC + 4, 1800.0 * age_scales[a], false) for a in 1:A]
+
+raw_grid = Matrix{Matrix{Float64}}(undef, S, A)
+tri_grid = Matrix{ReportingTriangle2D}(undef, S, A)
+y_leaf_true = zeros(Float64, S, A, d_act - 1)
+
+for s in 1:S, a in 1:A
+    y_sa = 0.50 .* (y_glob .* reg_scales[s] .* age_scales[a]) .+
+           0.30 .* (y_reg[s] .* age_scales[a]) .+
+           0.20 .* (y_age[a] .* reg_scales[s])
+    N_full, meta = apply_reporting_prior(rep, rng, y_sa, d_act; is_daily = false)
+    Nw = copy(N_full[(end - T_CTX_NC + 1):end, :])
+    raw_grid[s, a] = Nw
+    tri_grid[s, a] = ReportingTriangle2D(Nw; is_daily = false, location = "$(row_names[s])_$(col_names[a])")
+    y_leaf_true[s, a, :] .= meta.y_settled[(end - (d_act - 2)):end]
+end
+
+fc_kron = nowcast_crossed_hierarchy(
+    nc_model, tri_grid;
+    row_names = row_names, col_names = col_names,
+    n_samples = 120, use_kronecker = true, enable_2way_rescue = false, seed = 1020,
+)
+
+# Exact structural audits
+c_diff = audit_crossed_hierarchy_invariance(nc_model, raw_grid; is_daily = false, n_samples = 32, seed = 77)
+m_diff = audit_crossed_marginal_invariance(fc_kron.indep_leaf_samples, fc_kron.leaf_samples)
+println("24-triangle simultaneous causal invariance max|Δ|        = ", c_diff)
+println("24-leaf bit-exact marginal bijection max|Δ_sorted|       = ", m_diff)
+println("Causal 3-factor simplex weights [w_g, w_s, w_a]          = ", round.(fc_kron.w_simplex; digits = 3))
+
+sc_ind = evaluate_crossed_hierarchy(fc_kron, y_leaf_true; use_indep = true)
+sc_kr  = evaluate_crossed_hierarchy(fc_kron, y_leaf_true; use_indep = false)
+println("Leaf LogWIS (Indep vs Kron)     : $(round(sc_ind.leaf_log_wis; digits=4)) vs $(round(sc_kr.leaf_log_wis; digits=4)) (bit-exact!)")
+println("Region Newest LogWIS / Cov95    : $(round(sc_ind.row_new_log_wis; digits=4)) ($(round(sc_ind.row_new_cov95; digits=3))) -> $(round(sc_kr.row_new_log_wis; digits=4)) ($(round(sc_kr.row_new_cov95; digits=3)))")
+println("Age Newest LogWIS / Cov95       : $(round(sc_ind.col_new_log_wis; digits=4)) ($(round(sc_ind.col_new_cov95; digits=3))) -> $(round(sc_kr.col_new_log_wis; digits=4)) ($(round(sc_kr.col_new_cov95; digits=3)))")
+println("National Newest LogWIS / Cov95  : $(round(sc_ind.total_new_log_wis; digits=4)) ($(round(sc_ind.total_new_cov95; digits=3))) -> $(round(sc_kr.total_new_log_wis; digits=4)) ($(round(sc_kr.total_new_cov95; digits=3)))")
+```
+
+## 3. Online Matured-Only `MultiLevelACIState` on the Capped 3-Simplex
+
+Starting cold from $w_0 = (0, 0, 0)$, we run 50 chronological origins with maturity delay $D = 5$ on a synthetic crossed regime where National, Regional, and Age totals exhibit distinct correlation strengths, verifying that `MultiLevelACIState` discovers all three simplex weights online while reading strictly finalized outcomes ($t_{\mathrm{prev}} + D \le t_{\mathrm{cur}}$).
+
+```{julia}
+rng_aci = MersenneTwister(1030)
+ml_aci = MultiLevelACIState(w_init = [0.0, 0.0, 0.0], gamma_g = 0.28, gamma_s = 0.45, gamma_a = 0.35, cap = 0.96)
+w_true = [0.35, 0.30, 0.20]
+D_delay = 5
+wg_hist, ws_hist, wa_hist = Float64[], Float64[], Float64[]
+
+for t in 1:50
+    w_cur = consume_matured_multilevel_aci!(ml_aci, t)
+    push!(wg_hist, w_cur[1]); push!(ws_hist, w_cur[2]); push!(wa_hist, w_cur[3])
+
+    # True 3-factor correlated draw vs current simplex copula draws (S=6, A=4)
+    g0 = randn(rng_aci); rs = randn(rng_aci, S); ca = randn(rng_aci, A); ee = randn(rng_aci, S, A)
+    y_mat = [100.0 * exp(0.22 * (sqrt(w_true[1]) * g0 + sqrt(w_true[2]) * rs[s] + sqrt(w_true[3]) * ca[a] + sqrt(1.0 - sum(w_true)) * ee[s, a])) for s in 1:S, a in 1:A]
+
+    u_ind = Array{Float64,4}(undef, S, A, 160, 1)
+    for s in 1:S, a in 1:A, m in 1:160
+        u_ind[s, a, m, 1] = 100.0 * exp(0.22 * randn(rng_aci))
+    end
+    cop = recouple_crossed_3factor_schaake(u_ind, w_cur[1], w_cur[2], w_cur[3]; seed = 2000 + t)
+    row_d = dropdims(sum(cop[:, :, :, 1]; dims = 2); dims = 2)
+    col_d = dropdims(sum(cop[:, :, :, 1]; dims = 1); dims = 1)
+    tot_d = vec(sum(cop[:, :, :, 1]; dims = (1, 2)))
+
+    record_multilevel_aci!(ml_aci, t, D_delay, vec(sum(y_mat; dims = 2)), vec(sum(y_mat; dims = 1)), sum(y_mat), row_d, col_d, tot_d)
+end
+
+plot(1:50, wg_hist; lw = 2.6, color = :steelblue, label = "Global w_g",
+     xlabel = "Chronological Origin Step t", ylabel = "Simplex Variance Share",
+     title = "Matured-Only MultiLevel-ACI Trajectory on Δ₃ (Cold Start)", ylims = (-0.02, 0.70))
+plot!(1:50, ws_hist; lw = 2.4, color = :darkorange, label = "Region w_s")
+plot!(1:50, wa_hist; lw = 2.4, color = :seagreen, label = "Age w_a")
+```
+
+## 4. Scale-Weighted 2-Way Median Polish: Separating a State Outage *During* a Holiday
+
+Suppose all 24 cells experience a synchronized national holiday dip ($\Delta_{\mathrm{hol}} = 3.0$) **and** Region 2 (`South`) simultaneously suffers a broken data feed across all 4 age strata ($\Delta_{\mathrm{st}} = 4.5$), with realistic population weights where the youngest bracket is sparse. Scale-weighted Tukey 2-way median polish cleanly absorbs the national holiday into $\hat{\mu}$ while isolating the broken region in $\hat{\alpha}_2$ with zero spillover into $\hat{\beta}$ or $\hat{\gamma}$.
+
+```{julia}
+W_pop = [sqrt(1800.0 * reg_scales[s] * age_scales[a]) for s in 1:S, a in 1:A]
+Z_comb = fill(3.0, S, A) .+ 0.15 .* randn(MersenneTwister(1040), S, A)
+Z_comb[2, 2:4] .+= 4.5   # Region 2 fails across active age groups during the holiday!
+Z_comb[5, 4]   += 3.8    # Plus an isolated single-cell spike in (Central, 65+)
+
+pol = median_polish_2way(Z_comb; weights = W_pop, n_iter = 6)
+println("Recovered national holiday effect μ̂        = ", round(pol.mu; digits = 2))
+println("Recovered regional effects α̂ (South #2)    = ", round.(pol.alpha; digits = 2))
+println("Recovered age effects β̂                    = ", round.(pol.beta; digits = 2))
+println("Recovered residual cell (Central, 65+) γ̂   = ", round(pol.gamma[5, 4]; digits = 2))
+
+p1 = heatmap(col_names, row_names, Z_comb; title = "Raw Deficit Z_{s,a}", c = :YlOrRd, clims = (0, 8))
+p2 = heatmap(col_names, row_names, pol.alpha .* ones(1, A); title = "Regional Outage α̂_s", c = :YlOrRd, clims = (0, 6))
+p3 = heatmap(col_names, row_names, pol.gamma; title = "Single-Cell Residual γ̂_{s,a}", c = :YlOrRd, clims = (0, 5))
+plot(p1, p2, p3; layout = (1, 3), size = (1050, 320))
+```

@@ -34,6 +34,7 @@ include("long_horizon.jl")
 include("nowcast.jl")
 include("unified_triangle.jl")
 include("coupled3d.jl")
+include("multifactor_hierarchy.jl")
 
 export CTX_LEN, HORIZONS, N_HORIZONS, N_UNI_FEATS, N_DYN_STATS, N_PROMPT_DIM, N_EXPERTS,
        TREE_K, TREE_LEVELS, TREE_PARENTS, QL_23, REGIME_NAMES,
@@ -103,6 +104,13 @@ export CTX_LEN, HORIZONS, N_HORIZONS, N_UNI_FEATS, N_DYN_STATS, N_PROMPT_DIM, N_
        nowcast_mixed_frequency,
        audit_coupled_invariance, audit_clean_marginal_invariance,
        evaluate_coupled_nowcast,
+       CrossedHierarchyForecast, CrossedHierarchyScoreSummary, MultiLevelACIState,
+       project_capped_simplex, spd_unit_cholesky,
+       recouple_crossed_3factor_schaake, audit_crossed_marginal_invariance,
+       weighted_median, median_polish_2way,
+       nowcast_crossed_hierarchy, audit_crossed_hierarchy_invariance,
+       evaluate_crossed_hierarchy,
+       record_multilevel_aci!, consume_matured_multilevel_aci!,
        baseline_mack_nowcast, baseline_empirical_dow_nowcast, evaluate_nowcast
 
 end # module EpiJEPA

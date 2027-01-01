@@ -737,5 +737,74 @@ using EpiJEPA
         for k in 1:3, h in 1:4
             @test all(fc_mf.coupled_samples[k, :, h] .>= fc_mf.observed_trunc[k, h] - 1e-8)
         end
+
+        # 8h. Multi-Factor Kronecker Copula, MultiLevel-ACI & Scale-Weighted 2-Way Median Polish
+        # Simplex projection & SPD unit-diagonal Cholesky
+        wp = project_capped_simplex([0.6, 0.5, 0.4]; cap = 0.98)
+        @test all(wp .>= 0.0) && isapprox(sum(wp), 0.98; atol = 1e-12)
+        @test project_capped_simplex([0.2, 0.3, 0.1]; cap = 0.98) == [0.2, 0.3, 0.1]
+        C_emp = [1.0 0.85 0.40; 0.85 1.0 0.50; 0.40 0.50 1.0]
+        L_spd = spd_unit_cholesky(C_emp; shrink = 0.25)
+        @test all(i -> isapprox((L_spd * L_spd')[i, i], 1.0; atol = 1e-10), 1:3)
+
+        # Exact 4-regime separation of Tukey 2-way robust median polish (S=4, A=4)
+        Z_hol = fill(4.0, 4, 4)
+        p_hol = median_polish_2way(Z_hol)
+        @test isapprox(p_hol.mu, 4.0; atol = 1e-12)
+        @test maximum(abs.(p_hol.alpha)) < 1e-12 && maximum(abs.(p_hol.beta)) < 1e-12 && maximum(abs.(p_hol.gamma)) < 1e-12
+
+        Z_row = copy(Z_hol); Z_row[2, :] .+= 5.0
+        p_row = median_polish_2way(Z_row)
+        @test isapprox(p_row.mu, 4.0; atol = 1e-12) && isapprox(p_row.alpha[2], 5.0; atol = 1e-12)
+        @test maximum(abs.(p_row.beta)) < 1e-12 && maximum(abs.(p_row.gamma)) < 1e-12
+
+        Z_col = copy(Z_hol); Z_col[:, 3] .+= 6.0
+        p_col = median_polish_2way(Z_col)
+        @test isapprox(p_col.mu, 4.0; atol = 1e-12) && isapprox(p_col.beta[3], 6.0; atol = 1e-12)
+        @test maximum(abs.(p_col.alpha)) < 1e-12 && maximum(abs.(p_col.gamma)) < 1e-12
+
+        Z_cell = copy(Z_hol); Z_cell[1, 4] += 7.0
+        p_cell = median_polish_2way(Z_cell)
+        @test isapprox(p_cell.mu, 4.0; atol = 1e-12) && isapprox(p_cell.gamma[1, 4], 7.0; atol = 1e-12)
+        @test maximum(abs.(p_cell.alpha)) < 1e-12 && maximum(abs.(p_cell.beta)) < 1e-12
+
+        # Crossed 3 x 3 reporting-triangle hierarchy (9 leaves -> 3 rows + 3 cols -> 1 total)
+        raw_grid = Matrix{Matrix{Float64}}(undef, 3, 3)
+        tri_grid = Matrix{ReportingTriangle2D}(undef, 3, 3)
+        y_leaf_3x3 = zeros(Float64, 3, 3, 4)
+        for s in 1:3, a in 1:3
+            y_sa = sample_incidence(WavePlateauPrior(), rng, T_CTX_NC + 2, 80.0 + 30.0 * s + 15.0 * a, false)
+            N_sa, m_sa = apply_reporting_prior(rep, rng, y_sa, 5; is_daily = false)
+            Nw = copy(N_sa[(end - T_CTX_NC + 1):end, :])
+            raw_grid[s, a] = Nw
+            tri_grid[s, a] = ReportingTriangle2D(Nw; is_daily = false, location = "S$(s)_A$(a)")
+            y_leaf_3x3[s, a, :] .= m_sa.y_settled[(end - 3):end]
+        end
+
+        fc_4d = nowcast_crossed_hierarchy(nc_model, tri_grid; n_samples = 36, enable_2way_rescue = false, seed = 71)
+        @test size(fc_4d.leaf_samples) == (3, 3, 36, 4)
+        @test size(fc_4d.row_samples) == (3, 36, 4)
+        @test size(fc_4d.col_samples) == (3, 36, 4)
+        @test size(fc_4d.total_samples) == (36, 4)
+        @test all(isfinite, fc_4d.leaf_samples)
+        # Bit-exact leaf marginal preservation across all 9 leaves & exact additive coherence!
+        @test audit_crossed_marginal_invariance(fc_4d.indep_leaf_samples, fc_4d.leaf_samples) == 0.0
+        @test maximum(abs.(dropdims(sum(fc_4d.row_samples; dims = 1); dims = 1) .- fc_4d.total_samples)) < 1e-9
+        @test maximum(abs.(dropdims(sum(fc_4d.col_samples; dims = 1); dims = 1) .- fc_4d.total_samples)) < 1e-9
+        # Exact 9-triangle simultaneous causal invariance (0.0)
+        @test audit_crossed_hierarchy_invariance(nc_model, raw_grid; is_daily = false, n_samples = 24, seed = 72) == 0.0
+        sc_4d = evaluate_crossed_hierarchy(fc_4d, y_leaf_3x3)
+        @test isfinite(sc_4d.leaf_log_wis) && isfinite(sc_4d.row_new_log_wis) && isfinite(sc_4d.col_new_log_wis) && isfinite(sc_4d.total_new_log_wis)
+
+        # Strictly matured-only MultiLevelACIState on the capped 3-simplex
+        ml_aci = MultiLevelACIState(w_init = [0.0, 0.0, 0.0], cap = 0.98)
+        record_multilevel_aci!(
+            ml_aci, 10, 5,
+            fill(5000.0, 3), fill(5000.0, 3), 15000.0,
+            fill(100.0, 3, 36), fill(100.0, 3, 36), fill(300.0, 36),
+        )
+        @test consume_matured_multilevel_aci!(ml_aci, 14) == [0.0, 0.0, 0.0]  # not matured yet!
+        w_after = consume_matured_multilevel_aci!(ml_aci, 15)
+        @test all(w_after .> 0.0) && sum(w_after) <= 0.98 + 1e-12
     end
 end
