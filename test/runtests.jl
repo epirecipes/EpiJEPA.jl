@@ -806,5 +806,46 @@ using EpiJEPA
         @test consume_matured_multilevel_aci!(ml_aci, 14) == [0.0, 0.0, 0.0]  # not matured yet!
         w_after = consume_matured_multilevel_aci!(ml_aci, 15)
         @test all(w_after .> 0.0) && sum(w_after) <= 0.98 + 1e-12
+
+        # 8i. Multi-Modal Wastewater + Clinical Reporting-Triangle Fusion (`RatioAnchoredWWCalibrator`)
+        rng_ww = MersenneTwister(850)
+        T_ww = 90
+        # Synthetic leading wastewater (2-week biological lead) + drifting IHR + clinical reporting lapse!
+        ww_sig = Float64[10.0 * exp(0.8 * sin(2pi * t / 26.0) + 0.1 * randn(rng_ww)) for t in 1:T_ww]
+        y_true_ww = Float64[
+            500.0 * (ww_sig[max(1, t - 2)] / 10.0)^0.9 * exp(-0.004 * t + 0.08 * randn(rng_ww))
+            for t in 1:T_ww
+        ]
+        # Inject a 55% reporting-mandate collapse starting at week 72!
+        y_rep_ww = copy(y_true_ww)
+        y_rep_ww[72:84] .*= 0.42
+        N_ww_full, _ = apply_reporting_prior(rep, rng_ww, y_rep_ww, 5; is_daily = false)
+
+        cal_ww = RatioAnchoredWWCalibrator(max_lead = 3, min_init_pts = 16, freeze_thresh = 0.38)
+        for t_step in 30:80
+            update_ww_calibrator!(cal_ww, t_step, 5, y_rep_ww[1:(t_step - 5)], ww_sig[1:t_step])
+        end
+        @test cal_ww.is_fitted && cal_ww.rho_growth > 0.65 && cal_ww.tau_hat == 2
+        @test cal_ww.is_frozen  # Automatically froze alpha(t) when reporting collapsed at week 72!
+
+        # Exact dual-stream (Clinical Wedge + Future Wastewater) causal invariance == 0.0
+        N_win_ww = copy(N_ww_full[(80 - T_CTX_NC + 1):80, :])
+        @test audit_ww_triangle_invariance(nc_model, N_win_ww, y_rep_ww, ww_sig, 80; is_daily = false, n_samples = 32, seed = 88) == 0.0
+
+        # Multi-modal nowcast detects collapse (D_edge > 0, pi_hat < 0.7) and preserves physical floor
+        tri_ww = ReportingTriangle2D(N_win_ww; is_daily = false, location = "WW_Test")
+        nc_ww = nowcast_with_wastewater(nc_model, tri_ww, cal_ww, 80, ww_sig; n_samples = 48, seed = 89)
+        @test size(nc_ww.samples) == (48, 4) && all(isfinite, nc_ww.samples)
+        @test nc_ww.D_edge > 0.35 && nc_ww.pi_hat < 0.75
+        for h in 1:4
+            @test all(nc_ww.samples[:, h] .>= nc_ww.observed_trunc[h] - 1e-8)
+        end
+
+        # Zero-bias growth-anchored h = 1..4 forecast on clean origin t = 65
+        cal_clean = RatioAnchoredWWCalibrator(max_lead = 3, min_init_pts = 16)
+        update_ww_calibrator!(cal_clean, 65, 5, y_rep_ww[1:60], ww_sig[1:65])
+        tri_cl = ReportingTriangle2D(copy(N_ww_full[(65 - T_CTX_NC + 1):65, :]); is_daily = false, location = "WW_Clean")
+        fc_ww = forecast_with_wastewater(nc_model, tri_cl, cal_clean, 65, ww_sig; H = 4, n_samples = 48, seed = 90)
+        @test size(fc_ww.samples) == (48, 4) && all(isfinite, fc_ww.samples) && all(fc_ww.samples .>= 0.0)
     end
 end

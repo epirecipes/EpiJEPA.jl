@@ -35,6 +35,7 @@ include("nowcast.jl")
 include("unified_triangle.jl")
 include("coupled3d.jl")
 include("multifactor_hierarchy.jl")
+include("wastewater_fusion.jl")
 
 export CTX_LEN, HORIZONS, N_HORIZONS, N_UNI_FEATS, N_DYN_STATS, N_PROMPT_DIM, N_EXPERTS,
        TREE_K, TREE_LEVELS, TREE_PARENTS, QL_23, REGIME_NAMES,
@@ -111,6 +112,10 @@ export CTX_LEN, HORIZONS, N_HORIZONS, N_UNI_FEATS, N_DYN_STATS, N_PROMPT_DIM, N_
        nowcast_crossed_hierarchy, audit_crossed_hierarchy_invariance,
        evaluate_crossed_hierarchy,
        record_multilevel_aci!, consume_matured_multilevel_aci!,
+       RatioAnchoredWWCalibrator, WWTriangleNowcast, WWTriangleForecast,
+       update_ww_calibrator!, predict_ww_level, predict_ww_growth_delta,
+       fuse_ww_and_clinical_nowcast, nowcast_with_wastewater,
+       forecast_with_wastewater, audit_ww_triangle_invariance,
        baseline_mack_nowcast, baseline_empirical_dow_nowcast, evaluate_nowcast
 
 end # module EpiJEPA

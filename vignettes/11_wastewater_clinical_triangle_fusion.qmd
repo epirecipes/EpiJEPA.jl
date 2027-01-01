@@ -1,0 +1,127 @@
+---
+title: "11. Multi-Modal Wastewater + Clinical Reporting-Triangle Fusion"
+subtitle: "Breaking the Synchronized Clinical Ascertainment Wall with Ratio/Growth-Anchored Wastewater Calibration"
+author: "Simon D. W. Frost"
+date: last-modified
+format:
+  html:
+    toc: true
+    theme: cosmo
+    embed-resources: true
+execute:
+  warning: false
+engine: julia
+julia:
+  exeflags: ["--project=."]
+---
+
+## Overview
+
+When **all** jurisdictions experience a simultaneous clinical reporting drop—such as a nationwide holiday freeze, a testing-policy shift, or the May–November 2024 US federal NHSN hospital-reporting mandate lapse—clinical reporting triangles alone cannot distinguish an ascertainment collapse ($\Delta \log \pi_t < 0$) from a genuine epidemic decline ($\Delta \log Y_t < 0$).
+
+Continuous **wastewater viral load** $W_t$ is ascertainment-invariant ($\partial W_t / \partial \pi_t = 0$) and leads hospital admissions by $\tau \in \{1, 2, 3\}$ weeks with zero reporting delay. However, naive long-window level regression ($\log Y_t = \alpha + \beta \log W_{t-\tau}$) suffers severe drift because variant severity and immunity shift the infection–hospitalization-to-shedding ratio over time.
+
+`EpiJEPA.jl` resolves this via **`RatioAnchoredWWCalibrator`**, decomposing the link strictly causally into:
+
+1. **Log-growth elasticity $\hat{\beta}$ & biological lead $\hat{\tau}$** fitted on settled 2-week log-differences ($\Delta_2 \log Y$ vs. $\Delta_2 \log W$), gated by causal log-growth correlation $\hat{\rho}_g$;
+2. **Fast-tracking, anomaly-frozen local intercept $\hat{\alpha}(t)$** (6-week EWMA on consistent matured weeks, automatically frozen whenever an abrupt reporting collapse creates divergence $D_s > \tau_{\mathrm{freeze}}$);
+3. **Zero-bias growth-anchored `h = 1..4` forecasting** (`forecast_with_wastewater`) requiring zero wastewater extrapolation for $h \le \hat{\tau}$.
+
+```{julia}
+using EpiJEPA
+using Plots
+using Random
+using Statistics
+```
+
+## 1. Load or Train the Frozen 2D Compositional `NowcastJEPA` Backbone
+
+```{julia}
+ckpt_path = "nowcast_jepa_demo.jld2"
+nc_model = if isfile(ckpt_path)
+    load_model(ckpt_path)
+else
+    ds_nc = simulate_nowcast_dataset(64; seed = 1101)
+    cfg = NowcastConfig(
+        d_cell = 16, d_model = 24, d_latent_u = 6, n_heads = 2, hidden_readout = 24,
+        pretrain_epochs = 4, head_epochs = 4, batch_size = 16, head_batch_size = 16,
+        n_train_paths = 8, include_diag = false, verbose = false, seed = 1102,
+    )
+    fit_nowcast_jepa(ds_nc; config = cfg)
+end
+println("Loaded frozen 2D NowcastJEPA backbone (d_model = $(nc_model.config.d_model)).")
+```
+
+## 2. Simulate a Real-Style Reporting-Mandate Lapse & Rebound with Drifting IHR
+
+We construct a 100-week epidemic with a 2-week biological wastewater lead, gradual multi-year IHR decay (`exp(-0.004 * t)`), a **16-week reporting-mandate lapse** (weeks 68–83, completeness drops `93% → 36%` during a major summer wave), and a **mandate return** at week 84 (creating a spurious +160% jump in reported hospitalizations while true incidence and wastewater are declining). Completeness $\pi_t$ is kept **100% hidden** from all models.
+
+```{julia}
+rng = MersenneTwister(1110)
+T_tot, d_act = 100, 5
+ww_obs = Float64[8.0 * exp(0.85 * sin(2pi * t / 28.0) + 0.35 * sin(2pi * t / 14.0) + 0.08 * randn(rng)) for t in 1:T_tot]
+y_true = Float64[600.0 * (ww_obs[max(1, t - 2)] / 8.0)^0.92 * exp(-0.004 * t + 0.06 * randn(rng)) for t in 1:T_tot]
+
+pct_rep_hidden = fill(0.93, T_tot)
+pct_rep_hidden[68:83] .= 0.36
+y_reported = round.(y_true .* pct_rep_hidden)
+
+rep = CompositionalReportingPrior(balanced_clean_mix = true)
+N_full, _ = apply_reporting_prior(rep, rng, y_reported, d_act; is_daily = false)
+
+# Exact dual-stream (Clinical Wedge + Future Wastewater) causal invariance audit
+N_aud = copy(N_full[(76 - T_CTX_NC + 1):76, :])
+dual_diff = audit_ww_triangle_invariance(nc_model, N_aud, y_reported, ww_obs, 76; is_daily = false, n_samples = 40, seed = 77)
+println("Dual-stream (Clinical Wedge + Wastewater) causal invariance max|Δ| = ", dual_diff)
+```
+
+## 3. Online Zero-Label Ascertainment-Collapse Detection & Reconstruction
+
+Stepping chronologically from week 45 to week 94 (never seeing `pct_rep_hidden`), `RatioAnchoredWWCalibrator` discovers the 2-week biological lead, tracks IHR drift smoothly prior to week 68, **freezes automatically** when reporting collapses at week 68, reconstructs true un-reported hospitalizations through the lapse, and detects the week-84 mandate return cleanly.
+
+```{julia}
+cal = RatioAnchoredWWCalibrator(max_lead = 3, min_init_pts = 16, freeze_thresh = 0.38)
+wks = collect(48:94)
+clin_med, ww_med, true_v, rep_v, pi_hat_v = Float64[], Float64[], Float64[], Float64[], Float64[]
+
+for t in wks
+    update_ww_calibrator!(cal, t, d_act, y_reported[1:(t - d_act)], ww_obs[1:t])
+    N_w = copy(N_full[(t - T_CTX_NC + 1):t, :])
+    tri_t = ReportingTriangle2D(N_w; is_daily = false, location = "National")
+    res = nowcast_with_wastewater(nc_model, tri_t, cal, t, ww_obs; mode = :ascertainment_and_outage, n_samples = 80, seed = 1200 + t)
+    push!(clin_med, median(@view res.indep_samples[:, end]))
+    push!(ww_med, median(@view res.samples[:, end]))
+    push!(true_v, y_true[t])
+    push!(rep_v, y_reported[t])
+    push!(pi_hat_v, res.pi_hat)
+end
+
+println("Discovered causal lead τ̂ = $(cal.tau_hat) weeks, elasticity β̂ = $(round(cal.beta; digits=2)), ρ_growth = $(round(cal.rho_growth; digits=3))")
+
+p1 = plot(wks, true_v; lw = 2.8, color = :black, label = "True Incidence (Hidden)",
+          xlabel = "Week", ylabel = "Hospitalizations", title = "Counterfactual Ascertainment Reconstruction")
+plot!(p1, wks, rep_v; lw = 1.8, ls = :dot, color = :gray, label = "Reported Clinical (Lapse 68–83)")
+plot!(p1, wks, clin_med; lw = 2.2, color = :darkorange, label = "Clinical-JEPA Only")
+plot!(p1, wks, ww_med; lw = 2.6, color = :steelblue, label = "WW-Triangle-JEPA")
+
+p2 = plot(wks, pct_rep_hidden[wks]; lw = 2.5, color = :black, label = "Hidden True pct_rep",
+          xlabel = "Week", ylabel = "Completeness Ratio", title = "Zero-Label Inferred π̂ = exp(-D_t)", ylims = (0.0, 1.3))
+plot!(p2, wks, pi_hat_v; lw = 2.4, color = :crimson, label = "Inferred π̂ (No Labels)")
+plot(p1, p2; layout = (1, 2), size = (1050, 380))
+```
+
+## 4. Zero-Bias Growth-Anchored 4-Week Ahead Forecasting
+
+On a clean pre-lapse origin (week 60), `forecast_with_wastewater` anchors directly on `NowcastJEPA`'s `h = 0` clinical draws and transfers the already-observed 2-week biological wastewater lead to horizons `h = 1..4`.
+
+```{julia}
+cal_fc = RatioAnchoredWWCalibrator(max_lead = 3, min_init_pts = 16)
+update_ww_calibrator!(cal_fc, 60, d_act, y_reported[1:(60 - d_act)], ww_obs[1:60])
+tri_60 = ReportingTriangle2D(copy(N_full[(60 - T_CTX_NC + 1):60, :]); is_daily = false, location = "National")
+fc_4w = forecast_with_wastewater(nc_model, tri_60, cal_fc, 60, ww_obs; H = 4, n_samples = 120, seed = 1300)
+
+y_fut = y_reported[61:64]
+lw_c = mean(score_wis_23(@view(fc_4w.clinical_samples[:, h]), y_fut[h]).log_wis for h in 1:4)
+lw_f = mean(score_wis_23(@view(fc_4w.samples[:, h]), y_fut[h]).log_wis for h in 1:4)
+println("4-Week Ahead LogWIS — Clinical-JEPA-AR1: $(round(lw_c; digits=4)) | WW-Triangle-Forecast: $(round(lw_f; digits=4))")
+```
