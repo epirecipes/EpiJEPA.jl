@@ -1,0 +1,164 @@
+---
+title: "12. Multi-Region Spatial Counterfactual Auditing & Live Rollout Monitoring"
+subtitle: "Eliminating the Counterfactual Placebo False-Positive Explosion and Week-0 Right-Truncation Mirages"
+author: "Simon D. W. Frost"
+date: last-modified
+format:
+  html:
+    toc: true
+    theme: cosmo
+    embed-resources: true
+execute:
+  warning: false
+engine: julia
+julia:
+  exeflags: ["--project=."]
+---
+
+## Overview
+
+Evaluating a nationwide public-health intervention—such as a vaccine rollout across $K \approx 40\text{–}50$ states—requires comparing observed post-intervention incidence against a coherent national **no-intervention counterfactual** built from state-level trajectories.
+
+Two coupled statistical traps routinely corrupt national counterfactual evaluations:
+
+1. **Counterfactual Placebo False-Positive Explosion:** Summing $K$ *independent* state counterfactual trajectories artificially collapses national variance by $\sim 1/\sqrt{K}$. Even when every individual state's 95% counterfactual interval is well calibrated, independent national sums suffer catastrophic false-positive intervention alarms on pre-intervention placebo years and untreated negative-control pathogens.
+2. **Week-0 Right-Truncation Mirage:** During live rollout monitoring, clinical reporting delays make the most recent week appear severely depressed relative to a settled counterfactual—triggering false "instant vaccine effect" alarms on placebo weeks unless raw counts are first nowcasted.
+
+`EpiJEPA.jl` solves both problems strictly causally:
+
+- `forecast_spatial_counterfactual` builds level-anchored stationary seasonal world-model counterfactuals (`:jepa_seasonal`, avoiding linear ITS trend-extrapolation bias) and applies a strictly pre-intervention spatial Schaake-Shuffle copula (`recouple_spatial_trajectories`) that preserves every region's marginal distribution **bit-for-bit** (`max|Δ| = 0.0`).
+- `monitor_live_rollout_nowcast` pairs frozen zero-shot `NowcastJEPA` across $K$ right-truncated regional reporting triangles with the coupled spatial counterfactual to remove Week-0 right-truncation bias.
+
+```{julia}
+using EpiJEPA
+using Plots
+using Random
+using Statistics
+```
+
+## 1. Simulate a 24-Region Seasonal Epidemic Panel with Realistic Spatial Co-Movement
+
+We simulate 4 years of pre-intervention baseline history (`T_pre = 208` weeks) followed by a 2-year (`H = 104` weeks) test period across `K = 24` regions sharing biennial multi-region epidemic wave synchronization, and construct two evaluation outcomes:
+
+- **Placebo / Untreated Negative Control (`True Effect = 0%`)**: natural continuation of the seasonal epidemic;
+- **National Vaccine Rollout**: gradual uptake ramping to a `-65%` reduction over years 1–2.
+
+```{julia}
+rng = MersenneTwister(1201)
+K, T_pre, H = 24, 208, 104
+T_tot = T_pre + H
+woy = Int[((t - 1) % 52) + 1 for t in 1:T_tot]
+
+# Shared national epidemic wave (biennial + slow AR(1) macro shock)
+macro_sh = zeros(Float64, T_tot)
+for t in 2:T_tot
+    macro_sh[t] = 0.90 * macro_sh[t - 1] + 0.14 * randn(rng)
+end
+
+panel_placebo = zeros(Float64, K, T_tot)
+for k in 1:K
+    scale_k = 100.0 + 35.0 * k
+    phase_k = 0.08 * randn(rng)
+    st_sh = 0.0
+    for t in 1:T_tot
+        st_sh = 0.72 * st_sh + 0.16 * randn(rng)
+        seas = 0.90 * sin(2pi * (woy[t] - 1) / 52.0 + phase_k) + 0.25 * cos(4pi * (woy[t] - 1) / 52.0)
+        panel_placebo[k, t] = max(round(scale_k * exp(seas + macro_sh[t] + st_sh)), 0.0)
+    end
+end
+
+pre_panel = panel_placebo[:, 1:T_pre]
+fut_placebo = panel_placebo[:, (T_pre + 1):T_tot]
+vax_mult = Float64[1.0 - 0.68 * min(h / 52.0, 1.0) for h in 1:H]
+fut_vaccine = round.(fut_placebo .* permutedims(vax_mult))
+
+# Bit-exact causal future-data invariance audit
+causal_diff = audit_spatial_counterfactual_invariance(panel_placebo, woy, T_pre + 1, H; n_samples = 80, seed = 77)
+println("Multi-region counterfactual causal invariance max|Δ| = ", causal_diff)
+```
+
+## 2. Independent Sums vs. Causal Spatial Schaake-Shuffle Copula
+
+We generate `M = 200` counterfactual trajectories under `:jepa_seasonal` (both independent and spatially coupled) and the classical `:its_harmonic` baseline, verifying bit-exact state marginal preservation (`0.0`).
+
+```{julia}
+cf_jepa = forecast_spatial_counterfactual(pre_panel, woy[1:T_pre], woy[(T_pre + 1):T_tot]; method = :jepa_seasonal, n_samples = 200, seed = 1202)
+cf_its  = forecast_spatial_counterfactual(pre_panel, woy[1:T_pre], woy[(T_pre + 1):T_tot]; method = :its_harmonic,  n_samples = 200, seed = 1202)
+
+marg_diff = audit_spatial_marginal_bijection(cf_jepa.indep_state_samples, cf_jepa.coupled_state_samples)
+println("24-region spatial Schaake-Shuffle marginal bijection max|sorted_Δ| = ", marg_diff)
+
+ev_pl_its = evaluate_spatial_counterfactual(cf_its.indep_state_samples,    fut_placebo)
+ev_pl_ind = evaluate_spatial_counterfactual(cf_jepa.indep_state_samples,   fut_placebo)
+ev_pl_cop = evaluate_spatial_counterfactual(cf_jepa.coupled_state_samples, fut_placebo)
+ev_vx_cop = evaluate_spatial_counterfactual(cf_jepa.coupled_state_samples, fut_vaccine)
+
+println("\n--- Placebo Falsification (True Effect = 0%) ---")
+println("ITS-Harmonic-Indep  | StateCov95=$(round(ev_pl_its.state_cum_cov95; digits=3)) | NatWkCov95=$(round(ev_pl_its.nat_wk_cov95; digits=3)) (FPR=$(round(ev_pl_its.nat_wk_sig_any_rate; digits=3))) | NatCumCov95=$(ev_pl_its.nat_cum_cov95) | LogWIS=$(round(ev_pl_its.nat_wk_log_wis; digits=4))")
+println("JEPA-Seasonal-Indep | StateCov95=$(round(ev_pl_ind.state_cum_cov95; digits=3)) | NatWkCov95=$(round(ev_pl_ind.nat_wk_cov95; digits=3)) (FPR=$(round(ev_pl_ind.nat_wk_sig_any_rate; digits=3))) | NatCumCov95=$(ev_pl_ind.nat_cum_cov95) | LogWIS=$(round(ev_pl_ind.nat_wk_log_wis; digits=4))")
+println("JEPA-Coupled-Copula | StateCov95=$(round(ev_pl_cop.state_cum_cov95; digits=3)) | NatWkCov95=$(round(ev_pl_cop.nat_wk_cov95; digits=3)) (FPR=$(round(ev_pl_cop.nat_wk_sig_any_rate; digits=3))) | NatCumCov95=$(ev_pl_cop.nat_cum_cov95) | LogWIS=$(round(ev_pl_cop.nat_wk_log_wis; digits=4))")
+
+println("\n--- Real Vaccine Rollout Recovery (Coupled Copula) ---")
+println("JEPA-Coupled-Copula | ATT=$(round(ev_vx_cop.att_log; digits=3)) ($(round(ev_vx_cop.pct_change; digits=1))%) | Averted=$(round(ev_vx_cop.cases_averted_median/1e3; digits=1))k [$(round(ev_vx_cop.cases_averted_ci95[1]/1e3; digits=1))k, $(round(ev_vx_cop.cases_averted_ci95[2]/1e3; digits=1))k] | Detected=$(ev_vx_cop.nat_cum_sig_neg)")
+
+wks = collect(1:H)
+nat_pl = vec(sum(fut_placebo; dims = 1))
+nat_vx = vec(sum(fut_vaccine; dims = 1))
+
+ind_lo = Float64[quantile(@view(cf_jepa.indep_national_samples[:, h]), 0.025) for h in 1:H]
+ind_hi = Float64[quantile(@view(cf_jepa.indep_national_samples[:, h]), 0.975) for h in 1:H]
+cop_lo = Float64[quantile(@view(cf_jepa.coupled_national_samples[:, h]), 0.025) for h in 1:H]
+cop_med = Float64[median(@view(cf_jepa.coupled_national_samples[:, h])) for h in 1:H]
+cop_hi = Float64[quantile(@view(cf_jepa.coupled_national_samples[:, h]), 0.975) for h in 1:H]
+
+p1 = plot(wks, cop_med; ribbon = (cop_med .- cop_lo, cop_hi .- cop_med), fillalpha = 0.22,
+          color = :steelblue, lw = 2.0, label = "Coupled Copula 95% PI",
+          xlabel = "Weeks Post-T₀", ylabel = "National Cases", title = "Placebo (True Effect = 0%)")
+plot!(p1, wks, cop_med; ribbon = (cop_med .- ind_lo, ind_hi .- cop_med), fillalpha = 0.25,
+      color = :darkorange, lw = 0, label = "Indep Sum 95% PI (Too Narrow)")
+plot!(p1, wks, nat_pl; color = :black, lw = 2.2, label = "Observed Placebo")
+
+p2 = plot(wks, cop_med; ribbon = (cop_med .- cop_lo, cop_hi .- cop_med), fillalpha = 0.22,
+          color = :steelblue, lw = 2.0, label = "No-Vaccine Counterfactual 95% PI",
+          xlabel = "Weeks Post-T₀", ylabel = "National Cases", title = "Vaccine Rollout (Detected)")
+plot!(p2, wks, nat_vx; color = :crimson, lw = 2.4, label = "Observed Post-Vaccine")
+
+plot(p1, p2; layout = (1, 2), size = (1050, 380))
+```
+
+## 3. Live Week-0 Rollout Monitoring Under Clinical Right-Truncation
+
+Finally, we pair our frozen 2D `NowcastJEPA` backbone with `monitor_live_rollout_nowcast` across 8 right-truncated regional reporting triangles (`d_act = 5` weeks) at a **placebo** decision week (`True Effect = 0`), verifying exact multi-triangle wedge causal invariance (`0.0`) and showing how zero-shot nowcasting removes the Week-0 right-truncation mirage.
+
+```{julia}
+ckpt_path = "nowcast_jepa_demo.jld2"
+nc_model = if isfile(ckpt_path)
+    load_model(ckpt_path)
+else
+    ds_nc = simulate_nowcast_dataset(64; seed = 1205)
+    cfg = NowcastConfig(
+        d_cell = 16, d_model = 24, d_latent_u = 6, n_heads = 2, hidden_readout = 24,
+        pretrain_epochs = 4, head_epochs = 4, batch_size = 16, head_batch_size = 16,
+        n_train_paths = 8, include_diag = false, verbose = false, seed = 1206,
+    )
+    fit_nowcast_jepa(ds_nc; config = cfg)
+end
+
+rep = CompositionalReportingPrior(balanced_clean_mix = true)
+K_live = 8
+raw_tris = Matrix{Float64}[]
+tris_live = ReportingTriangle2D[]
+for k in 1:K_live
+    Nk, _ = apply_reporting_prior(rep, rng, vec(panel_placebo[k, 1:(T_pre + 1)]), 5; is_daily = false)
+    Nw = copy(Nk[(end - T_CTX_NC + 1):end, :])
+    push!(raw_tris, Nw)
+    push!(tris_live, ReportingTriangle2D(Nw; is_daily = false, location = "State_$k"))
+end
+
+wedge_diff = audit_live_rollout_invariance(nc_model, raw_tris, pre_panel[1:K_live, :], woy[1:T_pre], woy[T_pre + 1]; n_samples = 48, seed = 1209)
+live = monitor_live_rollout_nowcast(nc_model, tris_live, pre_panel[1:K_live, :], woy[1:T_pre], woy[T_pre + 1]; n_samples = 100, seed = 1210)
+
+println("Live 8-region reporting-wedge causal invariance max|Δ| = ", wedge_diff)
+println("Raw right-truncated Week-0 ATT bias = $(round(live.raw_att_log; digits=3)) | False Alarm = $(live.raw_false_alarm)")
+println("NowcastJEPA + Coupled CF ATT bias   = $(round(live.nowcast_att_log; digits=3)) | False Alarm = $(live.nowcast_false_alarm)")
+```

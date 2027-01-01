@@ -847,5 +847,59 @@ using EpiJEPA
         tri_cl = ReportingTriangle2D(copy(N_ww_full[(65 - T_CTX_NC + 1):65, :]); is_daily = false, location = "WW_Clean")
         fc_ww = forecast_with_wastewater(nc_model, tri_cl, cal_clean, 65, ww_sig; H = 4, n_samples = 48, seed = 90)
         @test size(fc_ww.samples) == (48, 4) && all(isfinite, fc_ww.samples) && all(fc_ww.samples .>= 0.0)
+
+        # 8j. Multi-Region Spatial Copula Counterfactual Auditing & Live Rollout Monitoring
+        rng_cf = MersenneTwister(860)
+        K_cf, T_pre_cf, H_cf = 10, 156, 52
+        woy_all = Int[((t - 1) % 52) + 1 for t in 1:(T_pre_cf + H_cf)]
+        # Shared national seasonal epidemic factor + state-level noise so states co-move realistically
+        nat_wave = Float64[0.35 * sin(2pi * t / 104.0) + 0.15 * randn(rng_cf) for t in 1:(T_pre_cf + H_cf)]
+        panel_cf = zeros(Float64, K_cf, T_pre_cf + H_cf)
+        for k in 1:K_cf
+            scale_k = 120.0 + 45.0 * k
+            for t in 1:(T_pre_cf + H_cf)
+                seas = 0.85 * sin(2pi * (woy_all[t] - 1) / 52.0)
+                panel_cf[k, t] = max(round(scale_k * exp(seas + nat_wave[t] + 0.18 * randn(rng_cf))), 0.0)
+            end
+        end
+        pre_cf = panel_cf[:, 1:T_pre_cf]
+        fut_placebo = panel_cf[:, (T_pre_cf + 1):end]
+        fut_vaccine = round.(fut_placebo .* 0.35)  # Strong -65% national vaccine rollout!
+
+        cf_res = forecast_spatial_counterfactual(pre_cf, woy_all[1:T_pre_cf], woy_all[(T_pre_cf + 1):end]; n_samples = 120, seed = 861)
+        @test size(cf_res.indep_state_samples) == (K_cf, 120, H_cf)
+        @test size(cf_res.coupled_state_samples) == (K_cf, 120, H_cf)
+        @test size(cf_res.coupled_national_samples) == (120, H_cf)
+        # Bit-exact state marginal preservation (0.0) and exact future-data causal invariance (0.0)!
+        @test audit_spatial_marginal_bijection(cf_res.indep_state_samples, cf_res.coupled_state_samples) == 0.0
+        @test audit_spatial_counterfactual_invariance(panel_cf, woy_all, T_pre_cf + 1, H_cf; n_samples = 64, seed = 862) == 0.0
+        # Coupled national intervals are wider than independent sums under positive spatial co-movement
+        iqr_ind = mean(quantile(@view(cf_res.indep_national_samples[:, h]), 0.975) - quantile(@view(cf_res.indep_national_samples[:, h]), 0.025) for h in 1:H_cf)
+        iqr_cop = mean(quantile(@view(cf_res.coupled_national_samples[:, h]), 0.975) - quantile(@view(cf_res.coupled_national_samples[:, h]), 0.025) for h in 1:H_cf)
+        @test iqr_cop > iqr_ind
+
+        # Placebo vs. real vaccine audit
+        ev_pl_cop = evaluate_spatial_counterfactual(cf_res.coupled_state_samples, fut_placebo)
+        ev_vx_cop = evaluate_spatial_counterfactual(cf_res.coupled_state_samples, fut_vaccine)
+        @test isfinite(ev_pl_cop.nat_wk_log_wis) && ev_pl_cop.nat_cum_sig_neg == false
+        @test ev_vx_cop.nat_cum_sig_neg == true && ev_vx_cop.pct_change < -45.0 && ev_vx_cop.cases_averted_ci95[1] > 0.0
+
+        # Baselines (:seasonal_clim, :its_harmonic) run cleanly
+        cf_its = forecast_spatial_counterfactual(pre_cf, woy_all[1:T_pre_cf], woy_all[(T_pre_cf + 1):end]; method = :its_harmonic, n_samples = 60, seed = 863)
+        @test all(isfinite, cf_its.coupled_national_samples)
+
+        # Live right-truncated rollout monitoring + multi-triangle causal wedge invariance == 0.0
+        raw_tris_lr = Matrix{Float64}[]
+        tris_lr = ReportingTriangle2D[]
+        for k in 1:4
+            Nk, _ = apply_reporting_prior(rep, rng_cf, vec(panel_cf[k, 1:(T_pre_cf + 1)]), 5; is_daily = false)
+            Nw = copy(Nk[(end - T_CTX_NC + 1):end, :])
+            push!(raw_tris_lr, Nw)
+            push!(tris_lr, ReportingTriangle2D(Nw; is_daily = false, location = "State$k"))
+        end
+        lr_res = monitor_live_rollout_nowcast(nc_model, tris_lr, panel_cf[1:4, 1:T_pre_cf], woy_all[1:T_pre_cf], woy_all[T_pre_cf + 1]; n_samples = 64, seed = 864)
+        @test isfinite(lr_res.raw_att_log) && isfinite(lr_res.nowcast_att_log)
+        @test abs(lr_res.nowcast_att_log) < abs(lr_res.raw_att_log) + 0.5
+        @test audit_live_rollout_invariance(nc_model, raw_tris_lr, panel_cf[1:4, 1:T_pre_cf], woy_all[1:T_pre_cf], woy_all[T_pre_cf + 1]; n_samples = 32, seed = 865) == 0.0
     end
 end

@@ -36,6 +36,7 @@ include("unified_triangle.jl")
 include("coupled3d.jl")
 include("multifactor_hierarchy.jl")
 include("wastewater_fusion.jl")
+include("spatial_counterfactuals.jl")
 
 export CTX_LEN, HORIZONS, N_HORIZONS, N_UNI_FEATS, N_DYN_STATS, N_PROMPT_DIM, N_EXPERTS,
        TREE_K, TREE_LEVELS, TREE_PARENTS, QL_23, REGIME_NAMES,
@@ -116,6 +117,11 @@ export CTX_LEN, HORIZONS, N_HORIZONS, N_UNI_FEATS, N_DYN_STATS, N_PROMPT_DIM, N_
        update_ww_calibrator!, predict_ww_level, predict_ww_growth_delta,
        fuse_ww_and_clinical_nowcast, nowcast_with_wastewater,
        forecast_with_wastewater, audit_ww_triangle_invariance,
+       SpatialCounterfactualForecast, SpatialCounterfactualAudit, LiveRolloutAuditResult,
+       fit_causal_spatial_cholesky, recouple_spatial_trajectories,
+       audit_spatial_marginal_bijection, forecast_spatial_counterfactual,
+       evaluate_spatial_counterfactual, audit_spatial_counterfactual_invariance,
+       monitor_live_rollout_nowcast, audit_live_rollout_invariance,
        baseline_mack_nowcast, baseline_empirical_dow_nowcast, evaluate_nowcast
 
 end # module EpiJEPA
