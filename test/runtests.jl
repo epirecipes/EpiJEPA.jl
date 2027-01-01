@@ -612,5 +612,76 @@ using EpiJEPA
             fc_wk2 = nowcast(loaded, tri_wk; n_samples = 25, seed = 12)
             @test maximum(abs.(fc_wk.samples .- fc_wk2.samples)) == 0.0
         end
+
+        # 8d. Zero-label latent-surprise anomaly gating (`Gated-FullWindow+U`) & pathologies
+        tri_drop90 = apply_surveillance_pathology(tri_wk, :lag0_drop_90)
+        tri_drop100 = apply_surveillance_pathology(tri_wk, :lag0_drop_100)
+        tri_freeze = apply_surveillance_pathology(tri_wk, :holiday_freeze_2)
+        @test all(tri_drop100.n_obs[(end - 2):end, 1] .== 0.0)
+        @test tri_freeze.n_obs[end, 1] == 0.0 && tri_freeze.n_obs[end - 1, 2] == 0.0
+
+        diag_clean = compute_causal_latent_surprise(nc_model, tri_wk)
+        diag_frz = compute_causal_latent_surprise(nc_model, tri_freeze)
+        @test length(diag_clean.gate) == size(tri_wk.n_obs, 1)
+        @test all(x -> 0.0 <= x <= 1.0, diag_clean.gate)
+        @test all(x -> isfinite(x) && x >= 0.0, diag_frz.diag_z)
+        @test diag_frz.diag_z[end] >= diag_clean.diag_z[end]
+
+        # Inactive deadzone pass-through reproduces `nowcast` bit-for-bit
+        gcfg_hi = LatentSurpriseGateConfig(deadzone = 1e6)
+        fc_g_off, d_off = nowcast_gated(nc_model, tri_wk; config = gcfg_hi, n_samples = 24, seed = 21)
+        fc_u_ref = nowcast(nc_model, tri_wk; n_samples = 24, seed = 21)
+        @test d_off.max_gate_edge == 0.0
+        @test maximum(abs.(fc_g_off.samples .- fc_u_ref.samples)) == 0.0
+
+        # Active FullWindow+U gating preserves received-floor monotonicity (Y_t >= C_obs_rec)
+        gcfg_on = LatentSurpriseGateConfig(deadzone = 0.0, midpoint = 0.1, full_window_dispersion = true, gamma_u = 1.25)
+        fc_g_on, d_on = nowcast_gated(nc_model, tri_drop100; config = gcfg_on, n_samples = 30, seed = 22)
+        @test d_on.max_gate_edge > 0.0
+        @test size(fc_g_on.samples) == (30, 4) && all(isfinite, fc_g_on.samples)
+        for j in 1:4
+            @test all(fc_g_on.samples[:, j] .>= fc_g_on.observed_trunc[j] - 1e-8)
+        end
+
+        # Bit-for-bit future-data causal invariance for gated path
+        @test audit_gated_nowcast_invariance(nc_model, N_win; is_daily = true, start_dow = 6, config = gcfg_on) == 0.0
+        @test audit_gated_nowcast_invariance(nc_model, N_wk; is_daily = false, config = gcfg_on) == 0.0
+
+        # 8e. Unified Nowcast-to-Forecast (`UnifiedForecastModel`) + Prospective JEPA-TTT
+        ds_uni = simulate_unified_nowcast_forecast_dataset(16; dynamics_priors = priors, reporting_prior = rep, seed = 820)
+        umodel = fit_unified_forecast(nc_model, ds_uni; hidden = 24, epochs = 2, batch_size = 8, n_train_paths = 6, seed = 821)
+        @test length(umodel.history) == 2 && all(isfinite, umodel.history)
+
+        ufc = nowcast_and_forecast(umodel, tri_wk; gated = false, n_samples = 24, seed = 31)
+        @test size(ufc.nowcast_samples) == (24, 4) && size(ufc.forecast_samples) == (24, H_UNI_FC)
+        @test size(ufc.joint_samples) == (24, 4 + H_UNI_FC) && all(isfinite, ufc.joint_samples)
+        @test audit_unified_invariance(umodel, N_wk; is_daily = false, gated = false) == 0.0
+        @test audit_unified_invariance(umodel, N_wk; is_daily = false, gated = true) == 0.0
+
+        # Strictly causal prospective TTT (only reads matured past targets)
+        ttt = ProspectiveTTTState(H_UNI_FC)
+        for o in 1:4
+            update_prospective_ttt!(ttt, o, ufc.forecast_samples, fill(180.0, H_UNI_FC))
+        end
+        b_early, s_early = prospective_ttt_params(ttt, 5, 5)
+        @test all(b_early .== 0.0) && all(s_early .== 1.0)  # none matured yet at cur_idx=5!
+        b_mat, s_mat = prospective_ttt_params(ttt, 20, 5)
+        @test all(isfinite, b_mat) && all(x -> 0.7 <= x <= 1.9, s_mat)
+        ufc_ttt = nowcast_and_forecast(umodel, tri_wk; ttt = ttt, cur_idx = 20, n_samples = 24, seed = 31)
+        @test all(isfinite, ufc_ttt.forecast_samples)
+
+        # 8f. Action-Conditioned Reporting-Triangle Counterfactuals (`TriangleActionModel`)
+        ds_act = simulate_triangle_action_dataset(16; reporting_prior = rep, seed = 830)
+        amodel = fit_triangle_action(nc_model, ds_act; d_hid = 24, epochs = 2, batch_size = 8, n_train_paths = 6, seed = 831)
+        @test length(amodel.history) == 2 && all(isfinite, amodel.history)
+
+        plan_zero = zeros(Float64, TRI_ACT_DIM, H_UNI_FC)
+        cf0 = forecast_triangle_counterfactual(amodel, tri_wk, plan_zero; n_samples = 24, seed = 41)
+        @test maximum(abs.(cf0.ite_log_mean)) == 0.0  # Exact structural zero-treatment constraint!
+        @test maximum(abs.(cf0.samples_action .- cf0.samples_baseline)) == 0.0
+
+        plan_bundle = repeat([0.35, 0.30, 0.40, 0.0], 1, H_UNI_FC)
+        cf_b = forecast_triangle_counterfactual(amodel, tri_drop100, plan_bundle; gated = true, gate_config = gcfg_on, n_samples = 24, seed = 42)
+        @test size(cf_b.samples_action) == (24, H_UNI_FC) && all(isfinite, cf_b.samples_action)
     end
 end

@@ -32,6 +32,7 @@ include("action_sim.jl")
 include("action_models.jl")
 include("long_horizon.jl")
 include("nowcast.jl")
+include("unified_triangle.jl")
 
 export CTX_LEN, HORIZONS, N_HORIZONS, N_UNI_FEATS, N_DYN_STATS, N_PROMPT_DIM, N_EXPERTS,
        TREE_K, TREE_LEVELS, TREE_PARENTS, QL_23, REGIME_NAMES,
@@ -80,6 +81,17 @@ export CTX_LEN, HORIZONS, N_HORIZONS, N_UNI_FEATS, N_DYN_STATS, N_PROMPT_DIM, N_
        modulate_nowcast_window, modulate_nowcast_paths, forward_nowcast_readout,
        nowcast_elbo_loss, nowcast_proper_loss,
        fit_nowcast_jepa, nowcast, audit_nowcast_invariance,
+       LatentSurpriseGateConfig, LatentSurpriseDiagnostic,
+       apply_surveillance_pathology, compute_causal_latent_surprise,
+       nowcast_gated, audit_gated_nowcast_invariance,
+       H_UNI_FC, TRI_ACT_DIM,
+       UnifiedForecastHeadLux, UnifiedForecastModel, UnifiedTrajectoryForecast,
+       ProspectiveTTTState, prospective_ttt_params, update_prospective_ttt!,
+       simulate_unified_nowcast_forecast_dataset, fit_unified_forecast,
+       nowcast_and_forecast, audit_unified_invariance,
+       TriangleActionHeadLux, TriangleActionModel, TriangleCounterfactualForecast,
+       simulate_triangle_action_dataset, fit_triangle_action,
+       forecast_triangle_counterfactual,
        baseline_mack_nowcast, baseline_empirical_dow_nowcast, evaluate_nowcast
 
 end # module EpiJEPA

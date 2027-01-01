@@ -1,0 +1,115 @@
+---
+title: "08. Unified Nowcast-to-Forecast & Reporting-Triangle Interventions"
+subtitle: "Seamless h ≤ 0 → h = 1..4 World-Model Rollouts, Prospective JEPA-TTT & Action-Conditioned Counterfactuals"
+author: "Simon D. W. Frost"
+format: html
+---
+
+## Overview
+
+A frozen 2D Axial reporting-triangle JEPA world model ([`NowcastJEPAModel`](@ref)) powers more than right-truncation completion. This vignette demonstrates two unified downstream capabilities built directly on top of the frozen world model:
+
+1. **Unified Nowcast-to-Forecast (`UnifiedForecastModel` + Prospective `JEPA-TTT`):** Anchors multi-horizon heavy-tail Student-$t$ forecasts ($h \in \{1, 2, 3, 4\}$) directly on each $h = 0$ posterior nowcast draw so right-truncation uncertainty flows seamlessly across the $h = 0$ seam, paired with strictly causal matured-only prospective calibration ([`ProspectiveTTTState`](@ref)) and `audit_unified_invariance == 0.0`.
+2. **Action-Conditioned Reporting-Triangle Counterfactuals (`TriangleActionModel`):** Trains an AdaLN-Zero intervention rollout head on paired Common-Random-Numbers (CRN) reporting triangles with exact structural zero-treatment invariance (`ITE(0) === 0`), supporting NPIs, lagged vaccination, the testing-isolation ascertainment paradox, held-out 3-lever OOD bundles, and decision-day outage protection via [`nowcast_gated`](@ref).
+
+```{julia}
+using EpiJEPA
+using Distributions
+using Plots
+using Random
+using Statistics
+
+gr()
+```
+
+## 1. Frozen 2D Axial World Model + Synthetic Unified Forecast & Action Heads
+
+```{julia}
+ckpt_path = "nowcast_jepa_demo.jld2"
+nc_model = if isfile(ckpt_path)
+    println("Loaded frozen synthetic-only NowcastJEPA checkpoint from ", ckpt_path)
+    load_model(ckpt_path)
+else
+    ds_nc = simulate_nowcast_dataset(256; seed = 2026)
+    fit_nowcast_jepa(ds_nc; config = NowcastConfig(d_cell = 24, d_model = 48, d_latent_u = 10, pretrain_epochs = 10, head_epochs = 12, verbose = false, seed = 42))
+end
+
+# Train synthetic Unified Nowcast-to-Forecast head (frozen backbone)
+ds_uni = simulate_unified_nowcast_forecast_dataset(256; seed = 2027)
+umodel = fit_unified_forecast(nc_model, ds_uni; hidden = 64, epochs = 14, batch_size = 32, n_train_paths = 10, seed = 42)
+
+# Train synthetic CRN Action-Conditioned Reporting-Triangle head (frozen backbone)
+ds_act = simulate_triangle_action_dataset(256; seed = 3101)
+amodel = fit_triangle_action(nc_model, ds_act; d_hid = 64, epochs = 16, batch_size = 32, n_train_paths = 10, seed = 42)
+
+println("Unified Forecast final loss : ", round(umodel.history[end]; digits = 4))
+println("Triangle Action final loss  : ", round(amodel.history[end]; digits = 4))
+```
+
+## 2. Seamless Joint Nowcast + Forecast Trajectory & Causal Invariance Audit
+
+```{julia}
+rng = MersenneTwister(2028)
+rep = CompositionalReportingPrior(balanced_clean_mix = true)
+y_raw = sample_incidence(WavePlateauPrior(), rng, T_CTX_NC + H_UNI_FC + 4, 400.0, false)
+N_full, meta = apply_reporting_prior(rep, rng, y_raw, 5; is_daily = false)
+
+ctx_end = 4 + T_CTX_NC
+N_win = copy(@view N_full[5:ctx_end, :])
+tri = ReportingTriangle2D(N_win; is_daily = false, location = "DemoWave")
+y_true_joint = meta.y_settled[(ctx_end - 3):(ctx_end + H_UNI_FC)]
+
+ufc = nowcast_and_forecast(umodel, tri; gated = true, n_samples = 160, seed = 7)
+diff_u = audit_unified_invariance(umodel, N_win; is_daily = false, gated = true)
+println("Unified nowcast+forecast causal invariance max|Δ| = ", diff_u)
+@assert diff_u == 0.0
+
+q025 = [quantile(@view(ufc.joint_samples[:, j]), 0.025) for j in 1:length(ufc.horizons)]
+q50  = [quantile(@view(ufc.joint_samples[:, j]), 0.50)  for j in 1:length(ufc.horizons)]
+q975 = [quantile(@view(ufc.joint_samples[:, j]), 0.975) for j in 1:length(ufc.horizons)]
+
+p_uni = plot(ufc.horizons, q50; ribbon = (q50 .- q025, q975 .- q50), fillalpha = 0.22, lw = 2.4,
+             color = :steelblue, label = "Unified JEPA (Median & 95% PI)",
+             xlabel = "Horizon (weeks; ≤ 0 nowcast, > 0 forecast)", ylabel = "Weekly Cases",
+             title = "Seamless Nowcast-to-Forecast Across h = 0", titlefontsize = 10)
+plot!(p_uni, ufc.horizons, y_true_joint; lw = 2.2, color = :black, label = "Settled Truth")
+scatter!(p_uni, ufc.horizons[1:4], ufc.observed_trunc; color = :crimson, ms = 4.5, label = "As-of Observed")
+vline!(p_uni, [0.5]; ls = :dash, color = :gray40, label = "Nowcast | Forecast Seam")
+```
+
+## 3. Counterfactual Policy Rollouts Under a 90% Decision-Day Reporting Outage
+
+We compare status-quo (`do(a = 0)`), strong NPI (`a[1] = 0.45`), testing + isolation (`a[3] = 0.55`), and a held-out 3-lever bundle (`NPI + Vaccination + Testing`) when a silent 90% lag-0 reporting outage strikes on decision day, protected by `gated = true`.
+
+```{julia}
+tri_out90 = apply_surveillance_pathology(tri, :lag0_drop_90)
+plan_0 = zeros(Float64, TRI_ACT_DIM, H_UNI_FC)
+plan_npi = repeat([0.45, 0.0, 0.0, 0.0], 1, H_UNI_FC)
+plan_test = repeat([0.0, 0.0, 0.55, 0.0], 1, H_UNI_FC)
+plan_ood = repeat([0.35, 0.35, 0.40, 0.0], 1, H_UNI_FC)
+
+cf_0 = forecast_triangle_counterfactual(amodel, tri_out90, plan_0; gated = true, n_samples = 160, seed = 9)
+cf_npi = forecast_triangle_counterfactual(amodel, tri_out90, plan_npi; gated = true, n_samples = 160, seed = 9)
+cf_test = forecast_triangle_counterfactual(amodel, tri_out90, plan_test; gated = true, n_samples = 160, seed = 9)
+cf_ood = forecast_triangle_counterfactual(amodel, tri_out90, plan_ood; gated = true, n_samples = 160, seed = 9)
+
+@assert maximum(abs.(cf_0.ite_log_mean)) == 0.0
+println("Exact zero-action ITE check : ", cf_0.ite_log_mean)
+println("Strong NPI log-ITE (h=1..4) : ", round.(cf_npi.ite_log_mean; digits = 3))
+println("Testing+Iso log-ITE (h=1..4): ", round.(cf_test.ite_log_mean; digits = 3))
+println("3-Lever OOD log-ITE (h=1..4): ", round.(cf_ood.ite_log_mean; digits = 3))
+
+m_0   = [median(@view cf_0.samples_baseline[:, h]) for h in 1:H_UNI_FC]
+m_npi = [median(@view cf_npi.samples_action[:, h]) for h in 1:H_UNI_FC]
+m_tst = [median(@view cf_test.samples_action[:, h]) for h in 1:H_UNI_FC]
+m_ood = [median(@view cf_ood.samples_action[:, h]) for h in 1:H_UNI_FC]
+
+p_cf = plot(1:H_UNI_FC, m_0; lw = 2.6, ls = :dash, color = :gray35, marker = :circle, label = "Status Quo do(a=0)",
+            xlabel = "Post-Decision Horizon (weeks)", ylabel = "Predicted Median Cases",
+            title = "Counterfactual Policies Under 90% Outage", titlefontsize = 10)
+plot!(p_cf, 1:H_UNI_FC, m_tst; lw = 2.4, color = :darkorange, marker = :utriangle, label = "Testing + Isolation")
+plot!(p_cf, 1:H_UNI_FC, m_npi; lw = 2.4, color = :steelblue, marker = :rect, label = "Strong NPI (0.45)")
+plot!(p_cf, 1:H_UNI_FC, m_ood; lw = 2.6, color = :forestgreen, marker = :star5, label = "OOD 3-Lever Bundle")
+
+plot(p_uni, p_cf; layout = (1, 2), size = (940, 370))
+```

@@ -1,0 +1,167 @@
+---
+title: "07. Surveillance Pathologies & Zero-Label Latent-Surprise Anomaly Gating"
+subtitle: "Silent Lag-0 Outages, Report-Date Holiday Freezes, Weekday Stratification & Full-Window Dispersion Inflation"
+author: "Simon D. W. Frost"
+format: html
+---
+
+## Overview
+
+Operational reporting triangles rarely obey stationary delay assumptions. Three recurring **surveillance pathologies** break standard multiplicative nowcasters:
+1. **Silent lag-0 reporting outages:** Newest-day intake drops $50\%$–$100\%$ with no explicit missing-data flag.
+2. **Day-of-week (DoW) calendar cycles:** Routine weekend reporting troughs followed by Monday backlogs.
+3. **Multi-step holiday freezes:** Entire reporting offices halt across *all* lags along the newest report-date diagonals simultaneously.
+
+`EpiJEPA.jl` wraps any frozen [`NowcastJEPAModel`](@ref) at inference time—with **zero retraining** and **zero real outage labels**—via [`nowcast_gated`](@ref) (`Gated-FullWindow+U`):
+- Combines the frozen Stage-1 latent outage probe (`probe_p`), weekday-stratified report-date diagonal shortfall (`diag_z`), and weekday-stratified lag-0 shortfall (`lag0_z`) through a low-false-alarm deadzone logistic gate ([`LatentSurpriseGateConfig`](@ref));
+- Convexly imputes suspect newest-diagonal cells toward causal weekday-matched historical priors;
+- Propagates epistemic uncertainty jointly through **gate-conditioned variational latent $u$ scaling** ($\sigma_u\sqrt{1 + \gamma_u g_{\max}^2}$) and decaying **full-window Fisher dispersion inflation**;
+- Projects all output quantiles onto the strictly causal actually received floor $C_{\mathrm{obs}, t}^{\mathrm{rec}}$;
+- Certifies exact zero future leakage via [`audit_gated_nowcast_invariance`](@ref) (`0.0`).
+
+```{julia}
+using EpiJEPA
+using Distributions
+using Plots
+using Random
+using Statistics
+
+gr()
+```
+
+## 1. Loading (or Training) a Frozen Synthetic-Only `NowcastJEPA` World Model
+
+We reuse the synthetic-only checkpoint saved by Vignette 06 when present, or train a fresh `NowcastJEPA` model purely on compositional synthetic triangles.
+
+```{julia}
+ckpt_path = "nowcast_jepa_demo.jld2"
+model = if isfile(ckpt_path)
+    println("Loaded frozen synthetic-only NowcastJEPA checkpoint from ", ckpt_path)
+    load_model(ckpt_path)
+else
+    rep = CompositionalReportingPrior(balanced_clean_mix = true)
+    ds = simulate_nowcast_dataset(384; reporting_prior = rep, daily_prob = 0.45, seed = 2026)
+    cfg = NowcastConfig(
+        d_cell = 24, d_model = 48, d_latent_u = 10, n_heads = 4, hidden_readout = 64,
+        pretrain_epochs = 14, head_epochs = 16, batch_size = 32, head_batch_size = 64,
+        n_train_paths = 12, verbose = false, seed = 42,
+    )
+    fit_nowcast_jepa(ds; config = cfg)
+end
+```
+
+## 2. Stress-Testing Six Surveillance Pathology Regimes (Zero Retraining)
+
+We generate **36 unseen reporting triangles** (18 daily hospital streams with strong weekend reporting troughs and $d_{\mathrm{act}} = 14$, plus 18 weekly streams with $d_{\mathrm{act}} = 5$) and evaluate every triangle under six causal regimes using [`apply_surveillance_pathology`](@ref):
+`:clean`, `:lag0_drop_50`, `:lag0_drop_75`, `:lag0_drop_90`, `:lag0_drop_100`, and `:holiday_freeze_2`.
+
+```{julia}
+rng_eval = MersenneTwister(2027)
+rep_eval = CompositionalReportingPrior(
+    enable_overdispersion = true,
+    enable_delay_drift = false,
+    enable_surge_congestion = false,
+    enable_outage_backlog = false,
+    enable_report_dow = true,
+    wide_daily_onset_dow = true,
+    balanced_clean_mix = false,
+)
+
+eval_tris = NamedTuple[]
+priors = default_dynamics_priors()
+for i in 1:36
+    is_d = i <= 18
+    d_act = is_d ? 14 : 5
+    scale = is_d ? (80.0 + 350.0 * rand(rng_eval)) : (120.0 + 600.0 * rand(rng_eval))
+    sdow = is_d ? mod(i - 1, 7) : 0
+    dp = priors[mod1(i, length(priors))]
+    y_raw = sample_incidence(dp, rng_eval, T_CTX_NC + 4, scale, is_d)
+    N_full, meta = apply_reporting_prior(rep_eval, rng_eval, y_raw, d_act; is_daily = is_d, start_dow = sdow)
+    N_win = copy(@view N_full[(end - T_CTX_NC + 1):end, :])
+    y_tr = copy(@view meta.y_settled[(end - d_act + 2):end])
+    tri = ReportingTriangle2D(N_win; is_daily = is_d, start_dow = mod(sdow + 4, 7), location = "Stream_$i")
+    push!(eval_tris, (tri = tri, N_win = N_win, y_tr = y_tr, is_d = is_d, sdow = mod(sdow + 4, 7)))
+end
+
+modes = [:clean, :lag0_drop_50, :lag0_drop_75, :lag0_drop_90, :lag0_drop_100, :holiday_freeze_2]
+gcfg = LatentSurpriseGateConfig()
+
+res_lw = Dict(k => Float64[] for k in ("Gated", "Ungated", "EmpDoW", "Mack"))
+res_c95 = Dict(k => Float64[] for k in ("Gated", "Ungated", "EmpDoW", "Mack"))
+gate_rates = Float64[]
+diag_z_by_mode = Dict(m => Float64[] for m in modes)
+
+println("Regime            | Gate% | Gated LW | Ungat LW | EmpDoW LW | Mack LW | Gated C95 | Ungat C95")
+println("-"^95)
+for m in modes
+    lw_g, lw_u, lw_e, lw_k = Float64[], Float64[], Float64[], Float64[]
+    c_g, c_u, c_e, c_k = Float64[], Float64[], Float64[], Float64[]
+    hits = 0
+    for (idx, ex) in enumerate(eval_tris)
+        tri_p = apply_surveillance_pathology(ex.tri, m)
+        fc_g, dg = nowcast_gated(model, tri_p; config = gcfg, n_samples = 100, seed = 100 + idx)
+        fc_u = nowcast(model, tri_p; n_samples = 100, seed = 100 + idx)
+        fc_e = baseline_empirical_dow_nowcast(tri_p; n_samples = 100, seed = 200 + idx)
+        fc_k = baseline_mack_nowcast(tri_p; n_samples = 100, seed = 300 + idx)
+
+        hits += dg.max_gate_edge > 0.15 ? 1 : 0
+        push!(diag_z_by_mode[m], dg.diag_z[end])
+
+        sg = evaluate_nowcast(fc_g, ex.y_tr; baseline = fc_k)
+        su = evaluate_nowcast(fc_u, ex.y_tr; baseline = fc_k)
+        se = evaluate_nowcast(fc_e, ex.y_tr; baseline = fc_k)
+        sk = evaluate_nowcast(fc_k, ex.y_tr; baseline = fc_k)
+        push!(lw_g, sg.log_wis); push!(lw_u, su.log_wis); push!(lw_e, se.log_wis); push!(lw_k, sk.log_wis)
+        push!(c_g, sg.cov95); push!(c_u, su.cov95); push!(c_e, se.cov95); push!(c_k, sk.cov95)
+    end
+    push!(gate_rates, 100.0 * hits / length(eval_tris))
+    push!(res_lw["Gated"], mean(lw_g)); push!(res_lw["Ungated"], mean(lw_u))
+    push!(res_lw["EmpDoW"], mean(lw_e)); push!(res_lw["Mack"], mean(lw_k))
+    push!(res_c95["Gated"], mean(c_g)); push!(res_c95["Ungated"], mean(c_u))
+    push!(res_c95["EmpDoW"], mean(c_e)); push!(res_c95["Mack"], mean(c_k))
+    println(
+        rpad(string(m), 18), "| ",
+        lpad(string(round(gate_rates[end]; digits = 1)), 5), " | ",
+        lpad(string(round(mean(lw_g); digits = 4)), 8), " | ",
+        lpad(string(round(mean(lw_u); digits = 4)), 8), " | ",
+        lpad(string(round(mean(lw_e); digits = 4)), 9), " | ",
+        lpad(string(round(mean(lw_k); digits = 4)), 7), " | ",
+        lpad(string(round(mean(c_g); digits = 3)), 9), " | ",
+        lpad(string(round(mean(c_u); digits = 3)), 9),
+    )
+end
+```
+
+## 3. Visualizing Outage Resilience & Zero-Label Pathology Disambiguation
+
+```{julia}
+x_lbls = ["Clean", "L0 -50%", "L0 -75%", "L0 -90%", "L0 -100%", "2d Freeze"]
+p1 = plot(1:6, res_lw["Gated"]; lw = 2.8, marker = :star5, ms = 7, color = :steelblue, label = "JEPA-LatentGated (FullWin+U)",
+          xticks = (1:6, x_lbls), ylabel = "Mean LogWIS (↓ better)", title = "Pathology Stress Ladder", titlefontsize = 10, legend = :topleft)
+plot!(p1, 1:6, res_lw["Ungated"]; lw = 2.0, ls = :dash, marker = :circle, color = :deepskyblue3, label = "JEPA-Ungated")
+plot!(p1, 1:6, res_lw["EmpDoW"]; lw = 1.9, ls = :dot, marker = :rect, color = :darkorange, label = "Empirical-DoW")
+plot!(p1, 1:6, res_lw["Mack"]; lw = 1.9, ls = :dashdot, marker = :diamond, color = :crimson, label = "EB-Mack")
+
+p2 = plot(1:6, res_c95["Gated"]; lw = 2.8, marker = :star5, ms = 7, color = :steelblue, label = "JEPA-LatentGated",
+          xticks = (1:6, x_lbls), ylabel = "Overall 95% Coverage", title = "Full-Window Coverage Calibration", titlefontsize = 10, ylims = (0.3, 1.02), legend = :bottomleft)
+plot!(p2, 1:6, res_c95["Ungated"]; lw = 2.0, ls = :dash, marker = :circle, color = :deepskyblue3, label = "JEPA-Ungated")
+plot!(p2, 1:6, res_c95["EmpDoW"]; lw = 1.9, ls = :dot, marker = :rect, color = :darkorange, label = "Empirical-DoW")
+plot!(p2, 1:6, res_c95["Mack"]; lw = 1.9, ls = :dashdot, marker = :diamond, color = :crimson, label = "EB-Mack")
+hline!(p2, [0.95]; ls = :dot, color = :forestgreen, lw = 1.5, label = "Nominal 95%")
+
+plot(p1, p2; layout = (1, 2), size = (920, 360))
+```
+
+## 4. Bit-for-Bit Causal Invariance Audit (`audit_gated_nowcast_invariance`)
+
+Perturbing every unobserved future cell in the lower-right wedge (`t + d - 1 > T`) by `+99,999` must leave the gated nowcast identical to machine precision (`0.0`).
+
+```{julia}
+ex_daily = eval_tris[1]
+ex_weekly = eval_tris[20]
+diff_d = audit_gated_nowcast_invariance(model, ex_daily.N_win; is_daily = true, start_dow = ex_daily.sdow, config = gcfg)
+diff_w = audit_gated_nowcast_invariance(model, ex_weekly.N_win; is_daily = false, start_dow = 0, config = gcfg)
+println("Gated causal invariance audit (daily)  max|Δ| = ", diff_d)
+println("Gated causal invariance audit (weekly) max|Δ| = ", diff_w)
+@assert diff_d == 0.0 && diff_w == 0.0
+```

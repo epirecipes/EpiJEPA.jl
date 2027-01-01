@@ -1969,3 +1969,376 @@ end
         end
     end
 end
+
+# ==============================================================================
+# 8. Zero-Label Latent-Surprise Anomaly Gating & Surveillance Pathologies
+# ==============================================================================
+
+"""
+    LatentSurpriseGateConfig(; kwargs...)
+
+Configuration for strictly causal, zero-label inference-time anomaly gating wrapping a frozen
+[`NowcastJEPAModel`](@ref) (Theorems 1–6; `Gated-FullWindow+U` design).
+
+Fields:
+  - `w_probe`, `w_diag`, `w_lag0`: combination weights for frozen JEPA probe logit, weekday-stratified
+    report-date diagonal shortfall `DiagZ`, and lag-0 shortfall `Lag0Z`.
+  - `probe_logit_shift`: additive logit offset before rectification `max(logit + shift, 0)`.
+  - `deadzone`: combined-score cutoff below which `g_t = 0` identically (low-false-alarm regime).
+  - `midpoint`, `scale`: logistic gate midpoint and temperature for `S_t >= deadzone`.
+  - `diag_freeze_z`, `diag_freeze_gate`: thresholds to also impute higher-lag cells on frozen diagonals.
+  - `gamma_disp`: Fisher information-loss dispersion inflation multiplier `sqrt(1 + gamma_disp * g^2)`.
+  - `gamma_u`: gate-conditioned variational regime-shift latent `u` variance multiplier.
+  - `full_window_dispersion`: propagate decaying dispersion across all active horizons (default `true`).
+  - `decay_rate`, `decay_floor`: horizon-decay schedule for full-window dispersion propagation.
+"""
+Base.@kwdef struct LatentSurpriseGateConfig
+    w_probe::Float64 = 0.85
+    w_diag::Float64 = 0.35
+    w_lag0::Float64 = 0.30
+    probe_logit_shift::Float64 = 1.5
+    deadzone::Float64 = 2.05
+    midpoint::Float64 = 2.65
+    scale::Float64 = 0.45
+    diag_freeze_z::Float64 = 2.0
+    diag_freeze_gate::Float64 = 0.35
+    gamma_disp::Float64 = 1.45
+    gamma_u::Float64 = 1.25
+    full_window_dispersion::Bool = true
+    decay_rate::Float64 = 0.88
+    decay_floor::Float64 = 0.55
+end
+
+"""Diagnostic outputs from [`compute_causal_latent_surprise`](@ref)."""
+struct LatentSurpriseDiagnostic
+    probe_p::Vector{Float64}
+    lag0_z::Vector{Float64}
+    diag_z::Vector{Float64}
+    combined_score::Vector{Float64}
+    gate::Vector{Float64}
+    lag0_prior_cnt::Vector{Float64}
+    diag_prior_cnt::Vector{Float64}
+    max_gate_edge::Float64
+end
+
+"""
+    apply_surveillance_pathology(tri::ReportingTriangle2D, mode::Symbol) -> ReportingTriangle2D
+
+Apply a strictly causal surveillance pathology perturbation to the observed upper-left triangle:
+  - `:clean` — unmodified copy
+  - `:lag0_drop_50`, `:lag0_drop_75`, `:lag0_drop_90`, `:lag0_drop_100` — silent lag-0 retention drop
+    across the trailing 3 reference periods
+  - `:holiday_freeze_2` — complete 2-step reporting-office freeze zeroing all cells on the newest
+    two report-date diagonals (`r >= T - 1`).
+"""
+function apply_surveillance_pathology(tri::ReportingTriangle2D, mode::Symbol)
+    mat = copy(tri.n_obs)
+    T, d_act = size(mat)
+    if mode === :clean
+        return ReportingTriangle2D(mat; is_daily = tri.is_daily, start_dow = tri.start_dow, location = tri.location, dates = tri.dates)
+    elseif mode === :lag0_drop_50 || mode === :lag0_drop_75 || mode === :lag0_drop_90 || mode === :lag0_drop_100
+        rho = mode === :lag0_drop_50 ? 0.50 : (mode === :lag0_drop_75 ? 0.25 : (mode === :lag0_drop_90 ? 0.10 : 0.0))
+        for t in max(1, T - 2):T
+            mat[t, 1] = floor(rho * mat[t, 1])
+        end
+        return ReportingTriangle2D(mat; is_daily = tri.is_daily, start_dow = tri.start_dow, location = tri.location, dates = tri.dates)
+    elseif mode === :holiday_freeze_2
+        for t in 1:T, d in 1:d_act
+            r = t + d - 1
+            if r >= T - 1 && r <= T
+                mat[t, d] = 0.0
+            end
+        end
+        return ReportingTriangle2D(mat; is_daily = tri.is_daily, start_dow = tri.start_dow, location = tri.location, dates = tri.dates)
+    else
+        throw(ArgumentError("Unknown surveillance pathology mode: $mode"))
+    end
+end
+
+"""
+    compute_causal_latent_surprise(model::NowcastJEPAModel, tri::ReportingTriangle2D;
+                                   config=LatentSurpriseGateConfig()) -> LatentSurpriseDiagnostic
+
+Compute strictly causal, zero-label anomaly scores combining:
+  1. Frozen JEPA Stage-1 physical outage probe probability `probe_p`,
+  2. Weekday-stratified lag-0 shortfall z-score `lag0_z`,
+  3. Weekday-stratified report-date diagonal shortfall z-score `diag_z`,
+and map the combined score through a low-false-alarm thresholded logistic deadzone gate `g_t ∈ [0, 1]`.
+"""
+function compute_causal_latent_surprise(
+    model::NowcastJEPAModel,
+    tri::ReportingTriangle2D;
+    config::LatentSurpriseGateConfig = LatentSurpriseGateConfig(),
+)
+    T, d_act = size(tri.n_obs)
+    f = build_nowcast_features(tri; include_diag = model.config.include_diag)
+
+    xc4 = reshape(f.x_cell, N_CELL_FEATS, D_MAX_NC, T_CTX_NC, 1)
+    xr3 = reshape(f.x_row, N_ROW_FEATS, T_CTX_NC, 1)
+    om3 = reshape(f.obs_mask, D_MAX_NC, T_CTX_NC, 1)
+    vd2 = reshape(f.valid_d, D_MAX_NC, 1)
+
+    zc, mup, _, _ = encode_nowcast_and_prior(model.backbone, xc4, xr3, om3, vd2, model.ps_backbone, model.st_backbone)
+    z_mean, _ = modulate_nowcast_window(model.backbone, zc, mup, model.ps_backbone, model.st_backbone)
+    p_raw, _ = model.backbone.phys_probe(z_mean, model.ps_backbone.phys_probe, model.st_backbone.phys_probe)
+    p_out_win = Float64.(NNlib.sigmoid.(vec(@view p_raw[3, :, 1])))
+
+    probe_p = zeros(Float64, T)
+    w_len = min(T, T_NOW_WIN)
+    probe_p[(T - w_len + 1):T] .= p_out_win[(T_NOW_WIN - w_len + 1):T_NOW_WIN]
+
+    # Pre-edge reference pool: rows 1..ref_end (strictly excluding trailing 3 rows)
+    ref_end = max(1, min(T, max(4, T - 3)))
+    log_lag0 = log1p.(max.(tri.n_obs[:, 1], 0.0))
+    lag0_z = zeros(Float64, T)
+    lag0_prior_cnt = zeros(Float64, T)
+
+    base_pool = @view log_lag0[1:ref_end]
+    base_med = median(base_pool)
+    base_mad = median(abs.(base_pool .- base_med))
+    base_sd = max(1.4826 * base_mad, length(base_pool) >= 2 ? std(base_pool; corrected = false) : 0.35, 0.35)
+
+    for t in 1:T
+        if tri.is_daily
+            w = mod(tri.start_dow + t - 1, 7)
+            vals_w = Float64[log_lag0[tp] for tp in 1:ref_end if mod(tri.start_dow + tp - 1, 7) == w]
+            if length(vals_w) >= 2
+                mu_w = median(vals_w)
+                mad_w = median(abs.(vals_w .- mu_w))
+                sd_w = max(1.4826 * mad_w, std(vals_w; corrected = false), 0.35)
+            else
+                mu_w, sd_w = base_med, base_sd
+            end
+        else
+            sl = @view log_lag0[max(1, ref_end - 5):ref_end]
+            mu_w = isempty(sl) ? base_med : median(sl)
+            sd_w = max(length(sl) >= 2 ? std(sl; corrected = false) : base_sd, 0.38)
+        end
+        lag0_prior_cnt[t] = max(0.0, expm1(mu_w))
+        lag0_z[t] = mu_w >= 0.70 ? max(0.0, (mu_w - log_lag0[t]) / sd_w) : 0.0
+    end
+
+    # Strictly causal weekday-stratified report-date diagonal shortfall
+    diag_obs = zeros(Float64, T)
+    for t in 1:T, d in 1:d_act
+        r = t + d - 1
+        if r <= T
+            diag_obs[r] += tri.n_obs[t, d]
+        end
+    end
+    log_diag = log1p.(diag_obs)
+    diag_z = zeros(Float64, T)
+    diag_prior_cnt = zeros(Float64, T)
+    d_ref_start = min(d_act + 1, max(1, ref_end - 7))
+    d_pool = ref_end >= d_ref_start ? @view(log_diag[d_ref_start:ref_end]) : @view(log_diag[1:ref_end])
+    d_med = isempty(d_pool) ? 0.0 : median(d_pool)
+    d_sd = max(isempty(d_pool) ? 0.35 : 1.4826 * median(abs.(d_pool .- d_med)), 0.35)
+
+    for r in 1:T
+        if tri.is_daily
+            w = mod(tri.start_dow + r - 1, 7)
+            vw = Float64[log_diag[rp] for rp in d_ref_start:ref_end if mod(tri.start_dow + rp - 1, 7) == w]
+            if length(vw) >= 2
+                mw = median(vw)
+                sw = max(1.4826 * median(abs.(vw .- mw)), std(vw; corrected = false), 0.35)
+            else
+                mw, sw = d_med, d_sd
+            end
+        else
+            sl = @view log_diag[max(d_ref_start, ref_end - 5):ref_end]
+            mw = isempty(sl) ? d_med : median(sl)
+            sw = max(length(sl) >= 2 ? std(sl; corrected = false) : d_sd, 0.35)
+        end
+        diag_prior_cnt[r] = max(0.0, expm1(mw))
+        diag_z[r] = mw >= 0.85 ? max(0.0, (mw - log_diag[r]) / sw) : 0.0
+    end
+
+    combined_score = zeros(Float64, T)
+    gate = zeros(Float64, T)
+    for t in 1:T
+        pc = clamp(probe_p[t], 1e-4, 1.0 - 1e-4)
+        logit_pos = max(0.0, log(pc / (1.0 - pc)) + config.probe_logit_shift)
+        s = config.w_probe * logit_pos + config.w_diag * diag_z[t] + config.w_lag0 * lag0_z[t]
+        combined_score[t] = s
+        gate[t] = s < config.deadzone ? 0.0 : (1.0 / (1.0 + exp(-(s - config.midpoint) / config.scale)))
+    end
+
+    max_g = maximum(@view gate[max(1, T - 2):T])
+    return LatentSurpriseDiagnostic(probe_p, lag0_z, diag_z, combined_score, gate, lag0_prior_cnt, diag_prior_cnt, max_g)
+end
+
+"""
+    nowcast_gated(model::NowcastJEPAModel, tri::ReportingTriangle2D;
+                  config=LatentSurpriseGateConfig(), n_samples=200, seed=42)
+                  -> Tuple{NowcastForecast, LatentSurpriseDiagnostic}
+
+Inference-time zero-label latent-surprise gated nowcasting (`Gated-FullWindow+U`):
+  - When `max_gate_edge <= 1e-6`, reproduces [`nowcast`](@ref) identically.
+  - When a silent lag-0 outage or report-date freeze is detected:
+    1. Convexly imputes suspect newest-diagonal cells toward causal weekday-matched historical priors,
+    2. Re-evaluates the frozen JEPA world model with gate-conditioned variational latent `u` scaling
+       `sqrt(1 + gamma_u * max_gate_edge^2)`,
+    3. Applies decaying full-window Fisher dispersion inflation `sqrt(1 + gamma_disp * g_eff^2)`,
+    4. Clamps all output trajectories onto the strictly causal actually received floor `C_obs_rec`.
+"""
+function nowcast_gated(
+    model::NowcastJEPAModel,
+    tri::ReportingTriangle2D;
+    config::LatentSurpriseGateConfig = LatentSurpriseGateConfig(),
+    n_samples::Int = 200,
+    seed::Int = 42,
+)
+    n_samples >= 1 || throw(ArgumentError("n_samples must be >= 1"))
+    T, d_act = size(tri.n_obs)
+    n_trunc = d_act - 1
+    c_obs_rec = Float64[sum(@view tri.n_obs[T - n_trunc + j, 1:(n_trunc - j + 1)]) for j in 1:n_trunc]
+
+    diag = compute_causal_latent_surprise(model, tri; config = config)
+    max_g = diag.max_gate_edge
+    if max_g <= 1e-6
+        return nowcast(model, tri; n_samples = n_samples, seed = seed), diag
+    end
+
+    # 1. Strictly causal convex prior imputation
+    N_gated = copy(tri.n_obs)
+    mk = compute_causal_triangle_mack(tri.n_obs, d_act; is_daily = tri.is_daily, start_dow = tri.start_dow)
+    ref_end = max(1, min(T, max(4, T - 3)))
+    c_hist_med = median(@view mk.c_mack_dow[max(1, ref_end - 5):ref_end])
+
+    for t in max(1, T - 2):T
+        gt = diag.gate[t]
+        if gt > 0.0 && diag.lag0_prior_cnt[t] > N_gated[t, 1]
+            N_gated[t, 1] = (1.0 - gt) * N_gated[t, 1] + gt * diag.lag0_prior_cnt[t]
+        end
+    end
+
+    for r in max(1, T - 1):T
+        gr = diag.gate[r]
+        if gr > config.diag_freeze_gate && diag.diag_z[r] > config.diag_freeze_z
+            for d in 2:d_act
+                t = r - d + 1
+                if 1 <= t <= T
+                    n_td_prior = c_hist_med * mk.hat_pmf[d]
+                    if n_td_prior > N_gated[t, d]
+                        N_gated[t, d] = (1.0 - gr) * N_gated[t, d] + gr * n_td_prior
+                    end
+                end
+            end
+        end
+    end
+
+    tri_g = ReportingTriangle2D(N_gated; is_daily = tri.is_daily, start_dow = tri.start_dow, location = tri.location, dates = tri.dates)
+
+    # 2. Evaluate frozen world model with gate-conditioned variational latent `u` scaling
+    rng = MersenneTwister(seed)
+    f = build_nowcast_features(tri_g; include_diag = model.config.include_diag)
+    xc4 = reshape(f.x_cell, N_CELL_FEATS, D_MAX_NC, T_CTX_NC, 1)
+    xr3 = reshape(f.x_row, N_ROW_FEATS, T_CTX_NC, 1)
+    om3 = reshape(f.obs_mask, D_MAX_NC, T_CTX_NC, 1)
+    vd2 = reshape(f.valid_d, D_MAX_NC, 1)
+    co2 = reshape(f.c_obs, T_CTX_NC, 1)
+    cm2 = reshape(f.c_mack_dow, T_CTX_NC, 1)
+    qo2 = reshape(f.q_obs, T_CTX_NC, 1)
+    la1 = Float32[f.log_anchor]
+    id1 = Float32[f.is_daily]
+
+    zc, mup, lvp, _ = encode_nowcast_and_prior(model.backbone, xc4, xr3, om3, vd2, model.ps_backbone, model.st_backbone)
+    half = max(1, cld(n_samples, 2))
+    eps_u = _interleave_antithetic(randn(rng, Float32, model.config.d_latent_u, half, 1))
+    u_scale = Float32(sqrt(1.0 + config.gamma_u * max_g^2))
+    u_paths = reshape(mup, model.config.d_latent_u, 1, 1) .+ (u_scale .* reshape(exp.(0.5f0 .* lvp), model.config.d_latent_u, 1, 1)) .* eps_u
+    h_paths, _ = modulate_nowcast_paths(model.backbone, zc, u_paths, model.ps_backbone, model.st_backbone)
+
+    mu_r, sg_r, lp_r, c_ow, _ = forward_nowcast_readout(
+        model.readout, zc, h_paths, xr3, co2, cm2, qo2, la1, id1, model.ps_readout, model.st_readout,
+    )
+    z_raw = _interleave_antithetic(randn(rng, Float32, T_NOW_WIN, half, 1))
+    t_sc = _sample_nc_t_scale(rng, get_nc_df(model.ps_readout, id1), half)
+    eps_corr = _nc_correlated_eps(z_raw, get_nc_rho(model.ps_readout, id1), t_sc)
+
+    log_rem_s = clamp.(mu_r .+ sg_r .* eps_corr, 0.0f0, 15.0f0)
+    rem_s = Float64.(expm1.(log_rem_s[:, 1:n_samples, 1]))
+    p_pos = Float64.(NNlib.sigmoid.(lp_r[:, 1]))
+    c_obs_w = Float64.(c_ow[:, 1])
+
+    for h in 1:T_NOW_WIN
+        if p_pos[h] < 0.995
+            n_zero = round(Int, (1.0 - max(p_pos[h], 0.005)) * n_samples)
+            if n_zero > 0
+                ord = sortperm(@view rem_s[h, :])
+                rem_s[h, ord[1:n_zero]] .= 0.0
+            end
+        end
+    end
+
+    h_start = T_NOW_WIN - n_trunc + 1
+    samples = zeros(Float64, n_samples, n_trunc)
+    for j in 1:n_trunc
+        h = h_start + j - 1
+        samples[:, j] .= c_obs_w[h] .+ rem_s[h, :]
+    end
+
+    # 3. Full-window (or trailing-3) Fisher dispersion inflation + received-floor clamping
+    g_tr = copy(@view diag.gate[(T - n_trunc + 1):T])
+    if config.full_window_dispersion
+        for j in 1:n_trunc
+            dist_edge = n_trunc - j
+            decay = max(config.decay_floor, config.decay_rate^dist_edge)
+            g_tr[j] = max(g_tr[j], decay * max_g)
+        end
+    elseif n_trunc >= 2
+        for j in max(1, n_trunc - 2):n_trunc
+            g_tr[j] = max(g_tr[j], 0.55 * max_g)
+        end
+    end
+
+    for j in 1:n_trunc
+        inf_j = sqrt(1.0 + config.gamma_disp * g_tr[j]^2)
+        ls = log1p.(max.(@view(samples[:, j]), 0.0))
+        med = median(ls)
+        for m in 1:n_samples
+            val = expm1(clamp(med + (ls[m] - med) * inf_j, 0.0, 15.0))
+            samples[m, j] = max(val, c_obs_rec[j])
+        end
+    end
+
+    hs = collect(-(n_trunc - 1):0)
+    mk_tr = copy(@view mk.c_mack_dow[(T - n_trunc + 1):T])
+    hist_set = copy(@view mk.c_obs[1:(T - n_trunc)])
+    z_emb = copy(@view zc[:, end, 1])
+
+    fc = NowcastForecast(tri.location, hs, samples, c_obs_rec, mk_tr, hist_set, z_emb, tri.is_daily)
+    return fc, diag
+end
+
+"""
+    audit_gated_nowcast_invariance(model::NowcastJEPAModel, full_triangle::AbstractMatrix{<:Real};
+                                   is_daily=false, start_dow=0, config=LatentSurpriseGateConfig(),
+                                   perturb=99999.0, seed=999) -> Float64
+
+Perturb every unobserved future lower-right cell (`t + d - 1 > T`) of `full_triangle` by `+perturb`
+and verify bit-for-bit invariance (`0.0`) of [`nowcast_gated`](@ref).
+"""
+function audit_gated_nowcast_invariance(
+    model::NowcastJEPAModel,
+    full_triangle::AbstractMatrix{<:Real};
+    is_daily::Bool = false,
+    start_dow::Int = 0,
+    config::LatentSurpriseGateConfig = LatentSurpriseGateConfig(),
+    perturb::Float64 = 99999.0,
+    seed::Int = 999,
+)
+    T, d_act = size(full_triangle)
+    mat_a = Float64.(full_triangle)
+    mat_b = copy(mat_a)
+    for t in 1:T, d in 1:d_act
+        if t + d - 1 > T
+            mat_b[t, d] += perturb
+        end
+    end
+    tri_a = ReportingTriangle2D(mat_a; is_daily = is_daily, start_dow = start_dow)
+    tri_b = ReportingTriangle2D(mat_b; is_daily = is_daily, start_dow = start_dow)
+    fa, _ = nowcast_gated(model, tri_a; config = config, n_samples = 64, seed = seed)
+    fb, _ = nowcast_gated(model, tri_b; config = config, n_samples = 64, seed = seed)
+    return maximum(abs.(fa.samples .- fb.samples))
+end
