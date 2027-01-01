@@ -1,0 +1,154 @@
+---
+title: "09. Coupled 3D Spatial, Multi-Pathogen & Mixed-Frequency Nowcasting"
+subtitle: "Bit-Exact Schaake-Shuffle Copula Reconciliation, Peer-Gated Outage Rescue & Matured-Only Coupled-ACI"
+author: "Simon D. W. Frost"
+format: html
+---
+
+## Overview
+
+Running an independent 2D reporting-triangle nowcaster per region, age stratum, or pathogen misses two critical structural properties of real surveillance hierarchies:
+
+1. **Independent-Sum Aggregate Variance Collapse:** Even when individual units have calibrated 95% coverage, summing independent unit draws averages out correlated national/reporting-delay errors, causing bottom-up aggregate intervals to under-cover sharply.
+2. **Localized Outages vs. Synchronized Holidays:** A single-stream detector cannot tell whether a sudden lag-0 drop in Region $k$ is a localized feed failure (where healthy peers reveal true growth) or a synchronized national holiday freeze.
+
+This vignette demonstrates `EpiJEPA.jl`'s 3D coupled extension ([`Coupled3DModel`](@ref)):
+
+- **Bit-exact Schaake-Shuffle Gaussian Copula** ([`recouple_schaake_shuffle`](@ref)): injects positive cross-unit covariance without altering any clean unit's marginal Student-$t$ distribution (`max|sorted_diff| == 0.0`).
+- **Scale-invariant 19-feature Cross-Unit Attention & Dual-Regime Peer Gating** ([`CrossUnitCouplerLux`](@ref)): borrows correlation-weighted peer growth during localized outages while keeping clean units untouched (`max|Δ| == 0.0` multi-unit causal audit).
+- **Online Matured-Only Adaptive Copula Calibration** ([`CoupledACIState`](@ref)): adapts $\lambda_t$ online strictly from matured past aggregate outcomes with zero marginal distortion.
+- **Mixed-Frequency Daily + Weekly Fusion** ([`nowcast_mixed_frequency`](@ref)): aligns daily and weekly reporting triangles onto a shared weekly coupling plane without retraining.
+
+```{julia}
+using EpiJEPA
+using Distributions
+using Plots
+using Random
+using Statistics
+
+gr()
+```
+
+## 1. Frozen 2D World Model + 100% Synthetic Coupled 3D Coupler
+
+```{julia}
+ckpt_path = "nowcast_jepa_demo.jld2"
+nc_model = if isfile(ckpt_path)
+    println("Loaded frozen synthetic-only NowcastJEPA checkpoint from ", ckpt_path)
+    load_model(ckpt_path)
+else
+    ds_nc = simulate_nowcast_dataset(256; seed = 2026)
+    fit_nowcast_jepa(ds_nc; config = NowcastConfig(d_cell = 24, d_model = 48, d_latent_u = 10, pretrain_epochs = 10, head_epochs = 12, verbose = false, seed = 42))
+end
+
+ds_c3 = simulate_coupled_panel_dataset(nc_model, 96; K = 6, n_ind_samples = 48, seed = 3201)
+c3_model = fit_coupled_nowcast_jepa(nc_model, ds_c3; d_sp = 48, n_heads = 4, epochs = 18, batch_size = 16, n_train_paths = 12, seed = 42)
+println("Coupled3D final loss: ", round(c3_model.history[end]; digits = 4))
+```
+
+## 2. Coherent Bottom-Up Reconciliation & Localized Single-Region Outage Rescue
+
+We simulate a 6-region coupled wave with shared national dynamics and correlated reporting speed, inject a silent **90% lag-0 outage** into Region 1 only, and verify both exact audits (`audit_coupled_invariance == 0.0` and `audit_clean_marginal_invariance == 0.0`).
+
+```{julia}
+rng = MersenneTwister(909)
+rep = CompositionalReportingPrior(balanced_clean_mix = true)
+K = 6
+y_glob = sample_incidence(WavePlateauPrior(), rng, T_CTX_NC + 4, 2400.0, false)
+shares = [0.28, 0.22, 0.18, 0.14, 0.10, 0.08]
+
+raw_clean = Matrix{Float64}[]
+tris_clean = ReportingTriangle2D[]
+y_true = zeros(Float64, K, 4)
+
+for k in 1:K
+    y_id = sample_incidence(WavePlateauPrior(), rng, T_CTX_NC + 4, 2400.0 * shares[k], false)
+    y_k = 0.80 .* (y_glob .* shares[k]) .+ 0.20 .* y_id
+    N_full, meta = apply_reporting_prior(rep, rng, y_k, 5; is_daily = false)
+    Nw = copy(N_full[(end - T_CTX_NC + 1):end, :])
+    push!(raw_clean, Nw)
+    push!(tris_clean, ReportingTriangle2D(Nw; is_daily = false, location = "Region_$k"))
+    y_true[k, :] .= meta.y_settled[(end - 3):end]
+end
+
+# Audit 1: Multi-unit causal invariance across all 6 unobserved wedges simultaneously
+c_diff = audit_coupled_invariance(c3_model, raw_clean; is_daily = false, n_samples = 64)
+fc_clean = nowcast_coupled(c3_model, tris_clean; n_samples = 160, seed = 42, uncorrelated_fallback = false)
+m_diff = audit_clean_marginal_invariance(fc_clean)
+
+println("Audit 1 (Multi-unit causal invariance)   max|Δ| = ", c_diff)
+println("Audit 2 (Clean marginal invariance)      max|Δ| = ", m_diff)
+@assert c_diff == 0.0
+@assert m_diff == 0.0
+
+# Inject a silent 90% lag-0 outage into Region 1 only
+tris_out = copy(tris_clean)
+tris_out[1] = apply_surveillance_pathology(tris_clean[1], :lag0_drop_90)
+fc_out = nowcast_coupled(c3_model, tris_out; n_samples = 160, seed = 42)
+
+y_tot = vec(sum(y_true; dims = 1))
+sc_c = evaluate_coupled_nowcast(fc_out, y_true, y_tot; target_k = 1, use_indep = false)
+sc_i = evaluate_coupled_nowcast(fc_out, y_true, y_tot; target_k = 1, use_indep = true)
+
+println("Region 1 outage probability (Coupled3D): ", round(fc_out.outage_prob[1]; digits = 3),
+        " vs healthy peers max: ", round(maximum(fc_out.outage_prob[2:end]); digits = 3))
+println("Outage Region 1 h=0 LogWIS — Coupled3D: ", round(sc_c.tgt_new_log_wis; digits = 4),
+        " vs Indep-JEPA: ", round(sc_i.tgt_new_log_wis; digits = 4))
+println("National Aggregate  LogWIS — Coupled3D: ", round(sc_c.agg_log_wis; digits = 4),
+        " (Cov95=", round(sc_c.agg_cov95; digits = 2), ") vs Indep-JEPA: ",
+        round(sc_i.agg_log_wis; digits = 4), " (Cov95=", round(sc_i.agg_cov95; digits = 2), ")")
+```
+
+```{julia}
+h_ax = fc_out.horizons
+agg_c = fc_out.aggregate_samples
+agg_i = dropdims(sum(fc_out.indep_samples; dims = 1); dims = 1)
+
+p1 = plot(h_ax, [median(@view agg_c[:, j]) for j in 1:4];
+          ribbon = ([median(@view agg_c[:, j]) - quantile(@view(agg_c[:, j]), 0.025) for j in 1:4],
+                    [quantile(@view(agg_c[:, j]), 0.975) - median(@view agg_c[:, j]) for j in 1:4]),
+          fillalpha = 0.22, lw = 2.4, color = :steelblue, label = "Coupled3D-JEPA (Copula)",
+          xlabel = "Horizon (weeks)", ylabel = "Total Cases", title = "National Bottom-Up Reconciliation", titlefontsize = 10)
+plot!(p1, h_ax, [median(@view agg_i[:, j]) for j in 1:4];
+      ribbon = ([median(@view agg_i[:, j]) - quantile(@view(agg_i[:, j]), 0.025) for j in 1:4],
+                [quantile(@view(agg_i[:, j]), 0.975) - median(@view agg_i[:, j]) for j in 1:4]),
+      fillalpha = 0.14, lw = 1.8, ls = :dash, color = :darkorange, label = "Indep-JEPA")
+plot!(p1, h_ax, y_tot; lw = 2.2, color = :black, label = "Settled National Truth")
+
+r1_c = fc_out.coupled_samples[1, :, :]
+r1_i = fc_out.indep_samples[1, :, :]
+p2 = plot(h_ax, [median(@view r1_c[:, j]) for j in 1:4];
+          ribbon = ([median(@view r1_c[:, j]) - quantile(@view(r1_c[:, j]), 0.025) for j in 1:4],
+                    [quantile(@view(r1_c[:, j]), 0.975) - median(@view r1_c[:, j]) for j in 1:4]),
+          fillalpha = 0.22, lw = 2.4, color = :teal, label = "Coupled3D-JEPA (Peer Rescue)",
+          xlabel = "Horizon (weeks)", ylabel = "Region 1 Cases", title = "Region 1 Under 90% Lag-0 Outage", titlefontsize = 10)
+plot!(p2, h_ax, [median(@view r1_i[:, j]) for j in 1:4]; lw = 1.8, ls = :dash, color = :crimson, label = "Indep-JEPA")
+plot!(p2, h_ax, y_true[1, :]; lw = 2.2, color = :black, label = "Settled Truth")
+scatter!(p2, h_ax, fc_out.observed_trunc[1, :]; color = :gray30, ms = 4.0, label = "As-of Observed")
+
+plot(p1, p2; layout = (1, 2), size = (920, 380))
+```
+
+## 3. Matured-Only Online `Coupled-ACI` & Mixed-Frequency Daily + Weekly Fusion
+
+```{julia}
+# Online matured-only Coupled-ACI starting from cold-start lambda_0 = 0.0
+aci = CoupledACIState(lambda_init = 0.0, gamma = 0.45)
+for step in 1:5:60
+    consume_matured_coupled_aci!(aci, step)
+    # Simulate an under-covered independent aggregate until lambda rises
+    eff_sd = 45.0 * (1.0 + 1.4 * aci.lambda)
+    draws = 500.0 .+ eff_sd .* randn(rng, 160)
+    y_obs = 500.0 + 95.0 * randn(rng)
+    record_coupled_aci!(aci, step, 5, y_obs, draws)
+end
+println("Coupled-ACI cold-start lambda trajectory: 0.00 -> ", round(aci.lambda; digits = 3))
+
+# Mixed-frequency fusion: 1 Daily triangle (d_act = 14) + 3 Weekly triangles (d_act = 5)
+y_d = sample_incidence(WavePlateauPrior(), rng, T_CTX_NC + 4, 300.0, true)
+N_d, _ = apply_reporting_prior(rep, rng, y_d, 14; is_daily = true, start_dow = 2)
+tri_daily = ReportingTriangle2D(N_d[(end - T_CTX_NC + 1):end, :]; is_daily = true, start_dow = 2, location = "Daily_State")
+fc_mf = nowcast_mixed_frequency(c3_model, [tri_daily], tris_clean[1:3]; n_samples = 80, seed = 77)
+println("Mixed-frequency aligned weekly posterior shape: ", size(fc_mf.coupled_samples),
+        " | mean lambda = ", round(mean(fc_mf.lambda); digits = 3))
+```

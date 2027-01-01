@@ -33,6 +33,7 @@ include("action_models.jl")
 include("long_horizon.jl")
 include("nowcast.jl")
 include("unified_triangle.jl")
+include("coupled3d.jl")
 
 export CTX_LEN, HORIZONS, N_HORIZONS, N_UNI_FEATS, N_DYN_STATS, N_PROMPT_DIM, N_EXPERTS,
        TREE_K, TREE_LEVELS, TREE_PARENTS, QL_23, REGIME_NAMES,
@@ -92,6 +93,16 @@ export CTX_LEN, HORIZONS, N_HORIZONS, N_UNI_FEATS, N_DYN_STATS, N_PROMPT_DIM, N_
        TriangleActionHeadLux, TriangleActionModel, TriangleCounterfactualForecast,
        simulate_triangle_action_dataset, fit_triangle_action,
        forecast_triangle_counterfactual,
+       D_PEER_COUPLED, Q_GRID_COUPLED,
+       CrossUnitCouplerLux, CoupledPanelDataset, Coupled3DModel,
+       CoupledNowcastForecast, CoupledScoreSummary, CoupledACIState,
+       recouple_schaake_shuffle, extract_coupled_panel_features,
+       forward_cross_unit_coupler, simulate_coupled_panel_dataset,
+       fit_coupled_nowcast_jepa, nowcast_coupled,
+       consume_matured_coupled_aci!, record_coupled_aci!,
+       nowcast_mixed_frequency,
+       audit_coupled_invariance, audit_clean_marginal_invariance,
+       evaluate_coupled_nowcast,
        baseline_mack_nowcast, baseline_empirical_dow_nowcast, evaluate_nowcast
 
 end # module EpiJEPA

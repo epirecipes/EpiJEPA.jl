@@ -683,5 +683,59 @@ using EpiJEPA
         plan_bundle = repeat([0.35, 0.30, 0.40, 0.0], 1, H_UNI_FC)
         cf_b = forecast_triangle_counterfactual(amodel, tri_drop100, plan_bundle; gated = true, gate_config = gcfg_on, n_samples = 24, seed = 42)
         @test size(cf_b.samples_action) == (24, H_UNI_FC) && all(isfinite, cf_b.samples_action)
+
+        # 8g. Coupled 3D Multi-Location/Multi-Pathogen JEPA, Coupled-ACI & Mixed-Frequency Fusion
+        ds_c3 = simulate_coupled_panel_dataset(nc_model, 12; K = 4, dynamics_priors = priors, reporting_prior = rep, n_ind_samples = 24, seed = 840)
+        @test size(ds_c3.peer_feats) == (D_PEER_COUPLED, 4, 12)
+        @test all(isfinite, ds_c3.peer_feats) && all(isfinite, ds_c3.q_grid)
+
+        c3_model = fit_coupled_nowcast_jepa(nc_model, ds_c3; d_sp = 24, n_heads = 2, epochs = 2, batch_size = 6, n_train_paths = 8, seed = 841)
+        @test length(c3_model.history) == 2 && all(isfinite, c3_model.history)
+
+        # Build a 4-unit coupled weekly panel
+        raw_mats = Matrix{Float64}[]
+        tris_c3 = ReportingTriangle2D[]
+        y_u_mat = zeros(Float64, 4, 4)
+        for u in 1:4
+            yu = sample_incidence(WavePlateauPrior(), rng, T_CTX_NC + 2, 180.0 + 40.0 * u, false)
+            Nu, mu = apply_reporting_prior(rep, rng, yu, 5; is_daily = false)
+            Nw = copy(Nu[(end - T_CTX_NC + 1):end, :])
+            push!(raw_mats, Nw)
+            push!(tris_c3, ReportingTriangle2D(Nw; is_daily = false, location = "Region$u"))
+            y_u_mat[u, :] .= mu.y_settled[(end - 3):end]
+        end
+
+        fc_c3 = nowcast_coupled(c3_model, tris_c3; n_samples = 40, seed = 51, uncorrelated_fallback = false)
+        @test size(fc_c3.coupled_samples) == (4, 40, 4)
+        @test size(fc_c3.aggregate_samples) == (40, 4)
+        @test all(isfinite, fc_c3.coupled_samples)
+        # Exact monotonicity floor Y_k >= C_obs_k across all K units
+        for k in 1:4, h in 1:4
+            @test all(fc_c3.coupled_samples[k, :, h] .>= fc_c3.observed_trunc[k, h] - 1e-8)
+        end
+        # Exact multi-unit causal invariance (0.0) & bit-exact clean marginal invariance (0.0)
+        @test audit_coupled_invariance(c3_model, raw_mats; is_daily = false, n_samples = 32, seed = 77) == 0.0
+        @test audit_clean_marginal_invariance(fc_c3) == 0.0
+
+        # Exact Schaake-Shuffle marginal bijection under arbitrary lambda_t
+        rc_draws = recouple_schaake_shuffle(fc_c3.coupled_samples, fc_c3.observed_trunc, 0.85; spread_mult = 1.0, seed = 99)
+        for k in 1:4, h in 1:4
+            @test maximum(abs.(sort(@view rc_draws[k, :, h]) .- sort(@view fc_c3.coupled_samples[k, :, h]))) == 0.0
+        end
+        sc_c3 = evaluate_coupled_nowcast(fc_c3, y_u_mat, vec(sum(y_u_mat; dims = 1)); target_k = 1)
+        @test isfinite(sc_c3.unit_log_wis) && isfinite(sc_c3.agg_log_wis) && isfinite(sc_c3.tgt_new_log_wis)
+
+        # Strictly matured-only Online Coupled-ACI (`CoupledACIState`)
+        aci = CoupledACIState(lambda_init = 0.0, gamma = 0.45)
+        record_coupled_aci!(aci, 10, 5, 10_000.0, fill(100.0, 40))  # guaranteed miss!
+        @test consume_matured_coupled_aci!(aci, 14) == 0.0          # not matured yet (10 + 5 > 14)!
+        @test consume_matured_coupled_aci!(aci, 15) > 0.0           # matured at step 15 -> lambda rises!
+
+        # Mixed-frequency Daily (d=14) + Weekly (d=5) fusion
+        fc_mf = nowcast_mixed_frequency(c3_model, [tri], tris_c3[1:2]; n_samples = 32, seed = 61)
+        @test size(fc_mf.coupled_samples) == (3, 32, 4) && all(isfinite, fc_mf.coupled_samples)
+        for k in 1:3, h in 1:4
+            @test all(fc_mf.coupled_samples[k, :, h] .>= fc_mf.observed_trunc[k, h] - 1e-8)
+        end
     end
 end
